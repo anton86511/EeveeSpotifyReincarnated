@@ -37,10 +37,8 @@ final class KaraokeOverlayPresenter {
         })
         let hosting = UIHostingController(rootView: view)
         hosting.overrideUserInterfaceStyle = .dark
-        // Glass needs the player visible behind it; the animated backdrop is opaque.
-        let glass = KaraokeGlass.isEnabled
-        hosting.modalPresentationStyle = glass ? .overFullScreen : .fullScreen
-        hosting.view.backgroundColor = glass ? .clear : .black
+        hosting.modalPresentationStyle = .fullScreen
+        hosting.view.backgroundColor = .black
 
         isPresented = true
         host.present(hosting, animated: true)
