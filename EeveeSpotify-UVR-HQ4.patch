@@ -682,7 +682,7 @@ index 0000000..8e339c2
 +    case immediate, hq4, melBand
 +
 +    static var supportedCases: [Self] {
-+        if #available(iOS 18.0, *) { return allCases }
++        if #available(iOS 18.0, *), Bundle.main.url(forResource: "MelBandRoFormer2s", withExtension: "mlmodelc") != nil { return allCases }
 +        return [.immediate, .hq4]
 +    }
 +
