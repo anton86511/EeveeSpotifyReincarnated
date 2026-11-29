@@ -14,7 +14,7 @@ struct KaraokeLyricsView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .topTrailing) {
-                Color.black.ignoresSafeArea()
+                Color(white: 118.0 / 255.0).ignoresSafeArea()
                 if let lyrics = model.lyrics {
                     content(lyrics: lyrics, layouts: model.layouts, screenWidth: geo.size.width)
                         // A new song starts from its own scroll position and state.
@@ -63,7 +63,7 @@ struct KaraokeLyricsView: View {
         Button(action: onDismiss) {
             Image(systemName: "chevron.down")
                 .font(.system(size: 18, weight: .semibold))
-                .foregroundColor(.white.opacity(0.85))
+                .foregroundColor(.white)
                 .padding(14)
                 .background(closeButtonBackground)
         }
@@ -97,6 +97,7 @@ private struct KaraokeScrollingLines: View {
                             layout: layout,
                             currentMs: currentMs,
                             isActiveLine: index == activeLineIndex,
+                            hasStarted: activeLineIndex.map { index <= $0 } ?? false,
                             availableWidth: max(0, screenWidth - horizontalPadding * 2),
                             alignment: alignment
                         )
