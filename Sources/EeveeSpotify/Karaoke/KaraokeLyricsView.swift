@@ -14,11 +14,7 @@ struct KaraokeLyricsView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .topTrailing) {
-                if KaraokeGlass.isEnabled {
-                    KaraokeGlassBackground().ignoresSafeArea()
-                } else {
-                    KaraokeBackgroundView()
-                }
+                Color.black.ignoresSafeArea()
                 if let lyrics = model.lyrics {
                     content(lyrics: lyrics, layouts: model.layouts, screenWidth: geo.size.width)
                         // A new song starts from its own scroll position and state.
