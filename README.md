@@ -22,11 +22,11 @@ This tweak makes Spotify think you have a Premium subscription, granting free li
 
 1. Open [**Actions → Build IPA (PATCHED)**](https://github.com/anton86511/EeveeSpotifyReincarnated/actions/workflows/buildpatched.yml). If you do not have write access, fork or sync the repository, enable Actions in your fork, and open the workflow there.
 2. Tap **Run workflow** and select a **release_version**. The four Releases choices build from the matching Git tag and include UVR Inst HQ 4 automatically. Leave **Use workflow from** on the default branch.
-3. Paste your own direct HTTPS download link into **ipa_url** and tap **Run workflow**. The Releases choices require a decrypted Spotify 9.2.2 IPA with the matching executable. Dropbox links with `dl=1` work if the runner can download the file without signing in.
+3. Paste your own direct HTTPS download link into **ipa_url** and tap **Run workflow**. The Spotify version is detected from the IPA independently of the selected Eevee release. Dropbox links with `dl=1` work if the runner can download the file without signing in.
 4. Open the completed run and download **EeveeSpotify-IPA** from **Artifacts**. The archive contains the built `.ipa`. Selecting **filebin** or **both** uploads the IPA to Filebin and puts a direct link in the run summary.
 5. After signing and installing, open **EeveeSpotify settings → Live Vocal Reduction** and choose **AI separation · UVR Inst HQ 4**. HQ 4 requires iOS 16 or later.
 
-To build a source branch, choose **custom-branch**, set **branch**, and enable **uvr_hq4** if you want HQ 4. Custom branch AI builds support the matching Spotify 9.2.0 and 9.2.2 executables.
+To build a source branch, choose **custom-branch**, set **branch**, and enable **uvr_hq4** if you want HQ 4. The workflow uses Pixie on matching Spotify 9.2.0 and 9.2.2 builds. Other versions use the standalone AudioToolbox integration, which requires a decrypted arm64 executable with compatible AudioToolbox imports. The workflow reports an audio compatibility error when those imports cannot be redirected. Build-time checks verify the audio module and model; playback requires testing on iOS.
 
 ## How to build an EeveeSpotify IPA using Github actions
 > [!NOTE]
