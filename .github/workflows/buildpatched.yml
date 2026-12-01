@@ -8,10 +8,14 @@ on:
         required: true
         type: string
       ipa_url:
-        description: "URL to a decrypted Spotify IPA (optional — IPA build is skipped if empty)"
+        description: "Direct HTTPS download URL for your decrypted Spotify IPA (e.g. Dropbox with dl=1)"
         default: ""
         required: false
         type: string
+      uvr_hq4:
+        description: "Bundle UVR Inst HQ 4 AI vocal removal (Spotify 9.2.0 / 9.2.2, iOS 16+)"
+        default: false
+        type: boolean
       upload_method:
         description: "Where to upload the built IPA"
         default: "artifacts"
@@ -28,7 +32,9 @@ env:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.uvr_hq4 && 'macos-26-intel' || 'macos-latest' }}
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -36,10 +42,75 @@ jobs:
           ref: ${{ inputs.branch }}
           fetch-depth: 0
           submodules: recursive
+          persist-credentials: false
+
+      - name: Require a source IPA for AI vocal removal
+        if: ${{ inputs.uvr_hq4 && inputs.ipa_url == '' }}
+        run: |
+          echo "::error::Enter your Spotify IPA download URL to build with AI vocal removal."
+          exit 1
+
+      - name: Download and inspect source IPA
+        if: ${{ inputs.ipa_url != '' }}
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          ENABLE_UVR_HQ4: ${{ inputs.uvr_hq4 }}
+        run: |
+          set -euo pipefail
+          url=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["inputs"]["ipa_url"])' "$GITHUB_EVENT_PATH")
+          if [[ ! "$url" =~ ^https:// || "$url" =~ [[:space:][:cntrl:]] ]]; then
+            echo "::error::Enter a direct HTTPS download URL for the Spotify IPA."
+            exit 1
+          fi
+          echo "::add-mask::${url//%/%25}"
+          curl --disable --proto '=https' --proto-redir '=https' --globoff \
+            --fail --silent --show-error --location --max-redirs 10 --connect-timeout 30 \
+            --max-time 600 --retry 2 --retry-max-time 900 --max-filesize 2147483648 \
+            --output "$GITHUB_WORKSPACE/spotify.ipa" -- "$url" || {
+              echo "::error::Could not download the IPA. Check that the link can download without signing in."
+              exit 1
+            }
+          options=()
+          if [[ "$ENABLE_UVR_HQ4" == true ]]; then
+            options+=(--require-ai)
+          fi
+          git show "$WORKFLOW_SHA:Tools/inspect-source-ipa.py" > "$RUNNER_TEMP/inspect-source-ipa.py"
+          version=$(python3 "$RUNNER_TEMP/inspect-source-ipa.py" "$GITHUB_WORKSPACE/spotify.ipa" "${options[@]}" 2>&1) || {
+            echo "::error::$version"
+            exit 1
+          }
+          echo "SPOT_VERSION=$version" >> "$GITHUB_ENV"
+          echo "Spotify version: $version"
+
+      - name: Apply the HQ 4 audio source
+        if: ${{ inputs.uvr_hq4 }}
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          git show "$WORKFLOW_SHA:EeveeSpotify-UVR-HQ4.patch" > "$RUNNER_TEMP/eevee-hq4.patch"
+          if ! git apply --check "$RUNNER_TEMP/eevee-hq4.patch"; then
+            echo "::error::This source branch is incompatible with HQ 4. Choose the Master source branch."
+            exit 1
+          fi
+          git apply "$RUNNER_TEMP/eevee-hq4.patch"
 
       - uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: '26.1.1'
+
+      - name: Test AI audio transitions
+        if: ${{ inputs.uvr_hq4 }}
+        run: |
+          xcrun --sdk macosx clang -std=c11 -framework AudioToolbox \
+            Tests/LiveInstrumentalStream.c -o "$RUNNER_TEMP/live-instrumental-test"
+          "$RUNNER_TEMP/live-instrumental-test"
+
+      - name: Ensure the Metal compiler is installed
+        run: |
+          if ! xcrun -sdk iphoneos metal -c Sources/EeveeSpotify/Karaoke/KaraokeBackgroundShader.metal \
+              -o "$RUNNER_TEMP/KaraokeBackgroundShader.air"; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
 
       - name: Setup Theos
         uses: actions/checkout@v4
@@ -85,20 +156,6 @@ jobs:
           path: ${{ env.DEB_PATH }}
           if-no-files-found: error
 
-      # ─── IPA build (only when ipa_url is provided) ───────────────────
-      
-      - uses: levibostian/action-hide-sensitive-inputs@v1
-
-      - name: Validate vanilla IPA
-        if: ${{ inputs.ipa_url != '' }}
-        run: |
-          wget "${{ inputs.ipa_url }}" --no-verbose -O ${{ github.workspace }}/spotify.ipa
-          file_type=$(file --mime-type -b ${{ github.workspace }}/spotify.ipa)
-          if [[ "$file_type" != "application/x-ios-app" && "$file_type" != "application/zip" ]]; then
-            echo "::error::Not a valid IPA: $file_type"
-            exit 1
-          fi
-
       - name: Build zxPluginsInject.dylib
         if: ${{ inputs.ipa_url != '' }}
         run: |
@@ -118,6 +175,8 @@ jobs:
 
       - name: Inject deb + framework into IPA (cyan)
         if: ${{ inputs.ipa_url != '' }}
+        env:
+          ENABLE_UVR_HQ4: ${{ inputs.uvr_hq4 }}
         run: |
           mkdir -p Outputs/IPAS
           DEB_EXTRACT="$RUNNER_TEMP/deb-extract"
@@ -128,10 +187,11 @@ jobs:
           BUNDLE_SRC=$(find "$DEB_EXTRACT" -type d -name 'EeveeSpotify.bundle' | head -1)
           FRAMEWORK_SRC=$(find "$DEB_EXTRACT" -type d -name 'EeveeSwiftProtobuf.framework' | head -1)
 
-          SPOT_VERSION=$(unzip -p ${{ github.workspace }}/spotify.ipa 'Payload/Spotify.app/Info.plist' \
-              | plutil -extract CFBundleShortVersionString raw - 2>/dev/null || echo "unknown")
           EEVEE_VERSION=$(grep -E '^Version:' control | awk '{print $2}')
           OUT="Outputs/IPAS/EeveeSpotify-${EEVEE_VERSION}-${SPOT_VERSION}.ipa"
+          if [[ "$ENABLE_UVR_HQ4" == true ]]; then
+            OUT="${OUT%.ipa}-HQ4.ipa"
+          fi
 
           INJECT=("$DYLIB_SRC")
           [ -n "$FRAMEWORK_SRC" ] && INJECT+=("$FRAMEWORK_SRC")
@@ -155,8 +215,6 @@ jobs:
           # The download manager lives in the SpotifyAudioProbe.dylib companion, which is only
           # built and bundled by NativeDownloads/tools/build_eevee_9192.py. Without this step the
           # IPA has no companion and Eevee hides the "Download manager" settings row.
-          SPOT_VERSION=$(unzip -p "$OUT_IPA" 'Payload/Spotify.app/Info.plist' \
-              | plutil -extract CFBundleShortVersionString raw - 2>/dev/null || echo "unknown")
           case "$SPOT_VERSION" in
             9.2.0|9.2.2) ;;
             *)
@@ -217,6 +275,35 @@ jobs:
         run: |
           chmod +x Tools/alt-icons.sh
           Tools/alt-icons.sh "$OUT_IPA"
+
+      - name: Bundle and verify UVR Inst HQ 4
+        if: ${{ inputs.uvr_hq4 }}
+        run: |
+          set -euo pipefail
+          model_dir=$(mktemp -d)
+          trap 'rm -rf "$model_dir"' EXIT
+          model_source="$model_dir/model-source.ipa"
+          model_url='https://github.com/anton86511/EeveeSpotifyReincarnated/releases/download/v7.5.0-spotify-9.2.2-hq4-nowplaying/EeveeSpotify-9.2.2-UVR-HQ4-NowPlaying.ipa'
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 \
+            --output "$model_source" -- "$model_url"
+          printf '%s  %s\n' 3316a28d783f5f667c307cabc14c9336d3b82e4205ce89d861e0372a0fe62359 "$model_source" | shasum -a 256 -c
+          app='Payload/Spotify.app'
+          model="$app/InstHQ4.mlmodelc"
+          probe="$app/Frameworks/SpotifyAudioProbe.dylib"
+          unzip -q "$model_source" "$model/*" -d "$model_dir"
+          test -s "$model_dir/$model/weights/weight.bin"
+
+          unzip -p "$OUT_IPA" "$probe" > "$model_dir/SpotifyAudioProbe.dylib"
+          xcrun nm -gUj "$model_dir/SpotifyAudioProbe.dylib" > "$model_dir/probe-symbols.txt"
+          grep -Fx '_SpotifyAudioProbeSetInstrumentalObserver' "$model_dir/probe-symbols.txt"
+
+          ipa_path="$PWD/$OUT_IPA"
+          (cd "$model_dir" && zip -qry "$ipa_path" "$model")
+          unzip -tq "$OUT_IPA"
+          unzip -Z1 "$OUT_IPA" > "$model_dir/ipa-entries.txt"
+          grep -Fx "$model/weights/weight.bin" "$model_dir/ipa-entries.txt"
+          grep -Fx "$probe" "$model_dir/ipa-entries.txt"
+          { echo "### UVR Inst HQ 4"; echo "- Spotify $SPOT_VERSION"; echo "- $(basename "$OUT_IPA")"; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload IPA artifact
         if: ${{ inputs.ipa_url != '' && (inputs.upload_method == 'artifacts' || inputs.upload_method == 'both') }}
