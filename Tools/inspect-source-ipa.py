@@ -1,4 +1,4 @@
-"""Read the supplied Spotify IPA version and check its audio profile for AI builds."""
+"""Inspect the Spotify IPA and select the matching Pixie profile when available."""
 
 import argparse
 import json
@@ -16,7 +16,7 @@ def executable_uuid(executable):
     header = executable.read(32)
     magic, cpu, _, _, count, size = struct.unpack_from("<6I", header)
     if magic != 0xFEEDFACF or cpu != 0x0100000C or size > 1024 * 1024:
-        raise ValueError("AI requires a thin arm64 Spotify executable.")
+        raise ValueError("Expected a thin arm64 Spotify executable.")
     commands = executable.read(size)
     if len(commands) != size or count > size // 8:
         raise ValueError("Invalid Spotify executable load commands.")
@@ -59,27 +59,29 @@ def inspect_ipa(path, require_ai):
         version = info.get("CFBundleShortVersionString")
         if not isinstance(version, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}", version):
             raise ValueError("Invalid Spotify version in Info.plist.")
-        if require_ai:
-            profiles = {}
-            for target in sorted(TARGETS.glob("spotify-*.json")):
-                profile = json.loads(target.read_text())
-                profiles[profile["spotify_version"]] = profile["uuid"]
-            if version not in profiles:
-                supported = ", ".join(profiles)
-                raise ValueError(f"Spotify {version} has no AI audio profile. Supported versions: {supported}.")
+        pixie = False
+        profile_path = TARGETS / f"spotify-{version}.json"
+        profile_exists = version in ("9.2.0", "9.2.2") and profile_path.is_file()
+        if require_ai or profile_exists:
             with archive.open(f"{APP}/Spotify") as executable:
-                if executable_uuid(executable) != profiles[version]:
-                    raise ValueError(f"Spotify {version} executable UUID does not match the AI audio profile.")
-        return version
+                uuid = executable_uuid(executable)
+            if profile_exists:
+                pixie = uuid == json.loads(profile_path.read_text())["uuid"]
+        return version, pixie
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ipa", type=Path)
     parser.add_argument("--require-ai", action="store_true")
+    parser.add_argument("--github-env", type=Path)
     args = parser.parse_args()
     try:
-        print(inspect_ipa(args.ipa, args.require_ai))
+        version, pixie = inspect_ipa(args.ipa, args.require_ai)
+        if args.github_env:
+            with args.github_env.open("a", encoding="utf-8") as output:
+                output.write(f"SPOT_VERSION={version}\nUSE_PIXIE={str(pixie).lower()}\n")
+        print(version)
     except (BadZipFile, OSError, ValueError, KeyError, struct.error, OverflowError) as error:
         parser.exit(1, f"Source IPA validation failed: {error}\n")
 
