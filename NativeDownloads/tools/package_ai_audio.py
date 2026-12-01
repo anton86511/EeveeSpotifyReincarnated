@@ -64,8 +64,9 @@ def package(ipa):
                 ["xcrun", "dyld_info", "-imports", str(executable)], text=True
             ).splitlines()
             for symbol in {change["symbol"] for change in manifest["changes"]}:
-                if not any(symbol in line.split() and probe.name in line for line in imports):
-                    raise ValueError(f"AudioToolbox import was not redirected: {symbol}")
+                matches = [line for line in imports if symbol in line]
+                if not matches or not all(probe.stem in line for line in matches):
+                    raise ValueError(f"AudioToolbox import was not redirected: {symbol} ({matches!r})")
 
             build_probe(work, probe)
             with ZipFile(output, "x", compression=ZIP_DEFLATED) as result:
