@@ -1,0 +1,2016 @@
+diff --git a/NativeDownloads/src/Diagnostics/AudioProbe.c b/NativeDownloads/src/Diagnostics/AudioProbe.c
+index 5a4e6a2..faaed50 100644
+--- a/NativeDownloads/src/Diagnostics/AudioProbe.c
++++ b/NativeDownloads/src/Diagnostics/AudioProbe.c
+@@ -42,6 +42,7 @@ static atomic_uint setCalls, callbackAttempts, lastScope, lastType, lastElement,
+ static atomic_int lastSetStatus;
+ static atomic_uint_fast64_t sampleBufferCalls, playerBufferCalls, compressedBuffers, extractionErrors;
+ static _Atomic(SAPPCMObserver) observer;
++static _Atomic(SAPInstrumentalObserver) instrumentalObserver;
+ static mach_timebase_info_data_t timebase;
+ 
+ static OSStatus describeUnit(AudioUnit unit, AudioComponentDescription *description) {
+@@ -196,7 +197,12 @@ static OSStatus render(void *refcon, AudioUnitRenderActionFlags *flags,
+         if(SAPDiagnosticsEnabled())atomic_fetch_add_explicit(&context->errors, 1, memory_order_relaxed);
+         return status;
+     }
+-    processPCM(context, atomic_load_explicit(&context->format, memory_order_acquire), data, frames, true);
++    const AudioStreamBasicDescription *format = atomic_load_explicit(&context->format, memory_order_acquire);
++    processPCM(context, format, data, frames, true);
++    SAPInstrumentalObserver effect = atomic_load_explicit(&instrumentalObserver, memory_order_acquire);
++    if (effect && format && data && !atomic_load_explicit(&context->retired, memory_order_relaxed)) {
++        effect(context, format, data, frames);
++    }
+     return status;
+ }
+ 
+@@ -363,6 +369,10 @@ SAP_EXPORT void SpotifyAudioProbeSetObserver(SAPPCMObserver callback) {
+     atomic_store_explicit(&observer, callback, memory_order_release);
+ }
+ 
++SAP_EXPORT void SpotifyAudioProbeSetInstrumentalObserver(SAPInstrumentalObserver callback) {
++    atomic_store_explicit(&instrumentalObserver, callback, memory_order_release);
++}
++
+ SAP_EXPORT void SpotifyAudioProbeReadSnapshot(SAPSnapshot *out) {
+     if (!out) return;
+     memset(out, 0, sizeof(*out));
+diff --git a/NativeDownloads/src/Public/AudioProbe.h b/NativeDownloads/src/Public/AudioProbe.h
+index b8971ae..9fa8acc 100644
+--- a/NativeDownloads/src/Public/AudioProbe.h
++++ b/NativeDownloads/src/Public/AudioProbe.h
+@@ -11,6 +11,10 @@
+ typedef void (*SAPPCMObserver)(const AudioStreamBasicDescription *format,
+                                AudioBufferList *buffers, UInt32 frames);
+ SAP_EXPORT void SpotifyAudioProbeSetObserver(SAPPCMObserver observer);
++// Optional playback effect. The source identity is stable for the active AudioUnit.
++typedef void (*SAPInstrumentalObserver)(const void *source, const AudioStreamBasicDescription *format,
++                                       AudioBufferList *buffers, UInt32 frames);
++SAP_EXPORT void SpotifyAudioProbeSetInstrumentalObserver(SAPInstrumentalObserver observer);
+ 
+ typedef struct {
+     bool backendReady;
+diff --git a/Sources/EeveeSpotify/Karaoke/HQ4InstrumentalModel.swift b/Sources/EeveeSpotify/Karaoke/HQ4InstrumentalModel.swift
+new file mode 100644
+index 0000000..1c4bbf6
+--- /dev/null
++++ b/Sources/EeveeSpotify/Karaoke/HQ4InstrumentalModel.swift
+@@ -0,0 +1,326 @@
++import Accelerate
++import CoreML
++
++enum InstrumentalError: Error {
++    case fft, modelOutput, gpuUnavailable
++}
++
++@available(iOS 16.0, *)
++final class InstrumentalModel {
++    static let sampleRate = 44_100
++    var window: Int { spectrum.sampleCount }
++    // This hop maps to an exact whole number of frames at 48 kHz as well.
++    let hop: Int
++
++    private let separatesVocals: Bool
++    private var roFormerModel: SpectrogramCoreML?
++    private var roFormerUsesGPU = false
++
++    private let spectrum: Spectrogram
++    private let url: URL
++    private let computeMode: InstrumentalComputeMode
++    private let cpuModel: SpectrogramCoreML?
++    private var gpuModel: SpectrogramCoreML?
++    private var failedGPUEpoch: UInt?
++
++    init(url: URL, mode: InstrumentalMode, computeMode: InstrumentalComputeMode,
++         gpuEpoch: UInt? = nil) throws {
++        self.url = url
++        self.computeMode = computeMode
++        separatesVocals = mode == .melBand
++        if separatesVocals {
++            spectrum = try Spectrogram(size: 2_048, bins: 1_025, hop: 441, frames: 201, outputGain: 1)
++            // 1.8 seconds of new audio, with 200 ms of overlap.
++            hop = 79_380
++            cpuModel = nil
++            let useGPU = computeMode != .cpuOnly && gpuEpoch != nil
++            do {
++                try loadRoFormer(useGPU: useGPU)
++            } catch {
++                guard useGPU, computeMode == .cpuAndGPU else { throw error }
++                failedGPUEpoch = gpuEpoch
++                try loadRoFormer(useGPU: false)
++            }
++            return
++        }
++        spectrum = try Spectrogram(size: 5_120, bins: 2_560, hop: 1_024, frames: 256, outputGain: 1)
++        hop = 235_200
++        if computeMode == .gpuPreferred {
++            cpuModel = nil
++        } else {
++            cpuModel = try SpectrogramCoreML(url: url, bins: spectrum.bins, frames: spectrum.frames,
++                                            computeUnits: .cpuOnly)
++        }
++    }
++
++    func prepareForPlayback(gpuEpoch: () -> UInt?) throws {
++        guard separatesVocals else { return }
++        let epoch = computeMode == .cpuOnly ? nil : gpuEpoch()
++        guard computeMode != .gpuPreferred || epoch != nil else { return }
++        // Pay Core ML's first-inference setup cost before starting the playback clock.
++        let silence = Array(repeating: Float.zero, count: 4 * spectrum.bins * spectrum.frames)
++        do {
++            _ = try predictRoFormer(silence, epoch: epoch, gpuEpoch: gpuEpoch)
++        } catch InstrumentalError.gpuUnavailable {
++            // The app may have left the foreground during preparation.
++        }
++    }
++
++    func separate(_ audio: [[Float]], gpuEpoch: () -> UInt?) throws -> [[Float]] {
++        let epoch = computeMode == .cpuOnly ? nil : gpuEpoch()
++        if separatesVocals {
++            let mix = spectrum.analyze(audio)
++            let vocals = try predictRoFormer(mix, epoch: epoch, gpuEpoch: gpuEpoch)
++            return try spectrum.reconstruct(zip(mix, vocals).map { $0.0 - $0.1 })
++        }
++        let canTryGPU = epoch != nil && epoch != failedGPUEpoch
++        guard canTryGPU || cpuModel != nil else { throw InstrumentalError.gpuUnavailable }
++
++        let mix = spectrum.analyze(audio)
++        let prediction: [Float]
++        if let epoch, let result = predictWithGPU(mix, epoch: epoch, gpuEpoch: gpuEpoch) {
++            prediction = result
++        } else if let cpuModel {
++            prediction = try cpuModel.predict(mix)
++        } else {
++            throw InstrumentalError.gpuUnavailable
++        }
++        return try spectrum.reconstruct(prediction)
++    }
++
++    private func loadRoFormer(useGPU: Bool) throws {
++        // Reload with one compute configuration at a time to limit model memory.
++        roFormerModel = nil
++        roFormerModel = try SpectrogramCoreML(url: url, bins: spectrum.bins, frames: spectrum.frames,
++                                             computeUnits: useGPU ? .cpuAndGPU : .cpuOnly)
++        roFormerUsesGPU = useGPU
++    }
++
++    private func predictRoFormer(_ mix: [Float], epoch: UInt?, gpuEpoch: () -> UInt?) throws -> [Float] {
++        if let epoch, epoch != failedGPUEpoch, gpuEpoch() == epoch {
++            do {
++                if !roFormerUsesGPU || roFormerModel == nil { try loadRoFormer(useGPU: true) }
++                if gpuEpoch() == epoch, let model = roFormerModel { return try model.predict(mix) }
++            } catch {
++                failedGPUEpoch = epoch
++                roFormerModel = nil
++            }
++        }
++        guard computeMode != .gpuPreferred else { throw InstrumentalError.gpuUnavailable }
++        if roFormerUsesGPU || roFormerModel == nil { try loadRoFormer(useGPU: false) }
++        guard let model = roFormerModel else { throw InstrumentalError.modelOutput }
++        return try model.predict(mix)
++    }
++
++    private func predictWithGPU(_ mix: [Float], epoch: UInt, gpuEpoch: () -> UInt?) -> [Float]? {
++        guard gpuEpoch() == epoch, epoch != failedGPUEpoch else { return nil }
++        do {
++            if gpuModel == nil {
++                gpuModel = try SpectrogramCoreML(url: url, bins: spectrum.bins, frames: spectrum.frames,
++                                                computeUnits: .cpuAndGPU)
++            }
++            guard gpuEpoch() == epoch else { return nil }
++            return try gpuModel?.predict(mix)
++        } catch {
++            // A prediction already in flight can lose access to the GPU at lock.
++            failedGPUEpoch = epoch
++            gpuModel = nil
++            return nil
++        }
++    }
++}
++
++private func reflected(_ index: Int, length: Int) -> Int {
++    if length <= 1 { return 0 }
++    let period = 2 * (length - 1)
++    let wrapped = (index % period + period) % period
++    return min(wrapped, period - wrapped)
++}
++
++@available(iOS 16.0, *)
++private final class SpectrogramCoreML {
++    private let model: MLModel
++    private let input: MLMultiArray
++    private let features: MLDictionaryFeatureProvider
++    private let shape: [Int]
++    private let contiguous: [Int]
++    private let bins: Int
++    private let frames: Int
++
++    init(url: URL, bins: Int, frames: Int, computeUnits: MLComputeUnits) throws {
++        let shape = [1, 4, bins, frames]
++        self.shape = shape
++        self.bins = bins
++        self.frames = frames
++        self.contiguous = [4 * bins * frames, bins * frames, frames, 1]
++        let configuration = MLModelConfiguration()
++        configuration.computeUnits = computeUnits
++        model = try MLModel(contentsOf: url, configuration: configuration)
++        guard let source = model.modelDescription.inputDescriptionsByName["input"]?.multiArrayConstraint,
++              let result = model.modelDescription.outputDescriptionsByName["output"]?.multiArrayConstraint,
++              source.shape.map(\.intValue) == shape, result.shape.map(\.intValue) == shape,
++              source.dataType == .float16, result.dataType == .float16 else {
++            throw InstrumentalError.modelOutput
++        }
++        input = try MLMultiArray(shape: shape.map { NSNumber(value: $0) }, dataType: .float16)
++        features = try MLDictionaryFeatureProvider(dictionary: ["input": MLFeatureValue(multiArray: input)])
++    }
++
++    func predict(_ mix: [Float]) throws -> [Float] {
++        guard mix.count == input.count, input.strides.map(\.intValue) == contiguous
++        else { throw InstrumentalError.modelOutput }
++        let destination = input.dataPointer.assumingMemoryBound(to: Float16.self)
++        for i in mix.indices { destination[i] = Float16(mix[i]) }
++        let prediction = try model.prediction(from: features)
++        guard let output = prediction.featureValue(for: "output")?.multiArrayValue,
++              output.dataType == .float16,
++              output.shape.map(\.intValue) == shape
++        else { throw InstrumentalError.modelOutput }
++        let strides = output.strides.map(\.intValue)
++        return withExtendedLifetime(output) {
++            let source = output.dataPointer.assumingMemoryBound(to: Float16.self)
++            if strides == contiguous {
++                return (0..<output.count).map { Float(source[$0]) }
++            }
++            return contiguousOutput(strides: strides, read: { Float(source[$0]) })
++        }
++    }
++
++    private func contiguousOutput(strides: [Int], read: (Int) -> Float) -> [Float] {
++        var values = Array(repeating: Float.zero, count: 4 * bins * frames)
++        for plane in 0..<4 {
++            for bin in 0..<bins {
++                let start = (plane * bins + bin) * frames
++                let offset = plane * strides[1] + bin * strides[2]
++                for frame in 0..<frames {
++                    values[start + frame] = read(offset + frame * strides[3])
++                }
++            }
++        }
++        return values
++    }
++}
++
++private final class Spectrogram {
++    let bins: Int
++    let frames: Int
++    let sampleCount: Int
++    private let n: Int
++    private let half: Int
++    private let hop: Int
++    private let forward: vDSP_DFT_Setup
++    private let inverse: vDSP_DFT_Setup
++    private let hann: [Float]
++    private let synthesisScale: [Float]
++
++    init(size: Int, bins: Int, hop: Int, frames: Int, outputGain: Float) throws {
++        guard bins > 0, bins <= size / 2 + 1 else { throw InstrumentalError.fft }
++        let length = vDSP_Length(size)
++        guard let forward = vDSP_DFT_zop_CreateSetup(nil, length, .FORWARD) else { throw InstrumentalError.fft }
++        guard let inverse = vDSP_DFT_zop_CreateSetup(nil, length, .INVERSE) else {
++            vDSP_DFT_DestroySetup(forward)
++            throw InstrumentalError.fft
++        }
++        let hann = (0..<size).map { i in 0.5 - 0.5 * cos(2 * Float.pi * Float(i) / Float(size)) }
++        let count = (frames - 1) * hop
++        let half = size / 2
++        var norm = Array(repeating: Float.zero, count: count)
++        for frame in 0..<frames {
++            let start = frame * hop - half
++            for i in max(0, -start)..<min(size, count - start) {
++                norm[start + i] += hann[i] * hann[i]
++            }
++        }
++        self.forward = forward
++        self.inverse = inverse
++        self.hann = hann
++        self.synthesisScale = norm.map { outputGain / (Float(size) * max($0, 0.000001)) }
++        self.n = size
++        self.half = half
++        self.bins = bins
++        self.frames = frames
++        self.hop = hop
++        self.sampleCount = count
++    }
++
++    deinit {
++        vDSP_DFT_DestroySetup(inverse)
++        vDSP_DFT_DestroySetup(forward)
++    }
++
++    func analyze(_ audio: [[Float]]) -> [Float] {
++        var spec = Array(repeating: Float.zero, count: 4 * bins * frames)
++        var re = Array(repeating: Float.zero, count: n)
++        var im = re
++        var realSpectrum = re
++        var imagSpectrum = re
++        for channel in 0..<2 {
++            let realBase = (2 * channel) * bins * frames
++            let imagBase = realBase + bins * frames
++            let samples = audio[channel]
++            for frame in 0..<frames {
++                let start = frame * hop - half
++                if start >= 0 && start + n <= sampleCount {
++                    samples.withUnsafeBufferPointer { samples in
++                        hann.withUnsafeBufferPointer { window in
++                            vDSP_vmul(samples.baseAddress! + start, 1, window.baseAddress!, 1, &re, 1, vDSP_Length(n))
++                        }
++                    }
++                } else {
++                    for i in 0..<n {
++                        re[i] = samples[reflected(start + i, length: sampleCount)] * hann[i]
++                    }
++                }
++                vDSP_vclr(&im, 1, vDSP_Length(n))
++                vDSP_DFT_Execute(forward, re, im, &realSpectrum, &imagSpectrum)
++                for bin in 0..<bins {
++                    let index = bin * frames + frame
++                    spec[realBase + index] = realSpectrum[bin]
++                    spec[imagBase + index] = imagSpectrum[bin]
++                }
++            }
++        }
++        return spec
++    }
++
++    func reconstruct(_ stem: [Float]) throws -> [[Float]] {
++        var audioOut = [[Float]]()
++        audioOut.reserveCapacity(2)
++        var re = Array(repeating: Float.zero, count: n)
++        var im = re
++        var signal = re
++        var imaginarySignal = re
++        for channel in 0..<2 {
++            let realBase = (2 * channel) * bins * frames
++            let imagBase = realBase + bins * frames
++            var reconstructed = Array(repeating: Float.zero, count: sampleCount)
++            for frame in 0..<frames {
++                re[0] = stem[realBase + frame]
++                im[0] = 0
++                re[half] = bins > half ? stem[realBase + half * frames + frame] : 0
++                im[half] = 0
++                for bin in 1..<min(bins, half) {
++                    let index = bin * frames + frame
++                    let real = stem[realBase + index]
++                    let imag = stem[imagBase + index]
++                    re[bin] = real
++                    im[bin] = imag
++                    re[n - bin] = real
++                    im[n - bin] = -imag
++                }
++                vDSP_DFT_Execute(inverse, re, im, &signal, &imaginarySignal)
++                let start = frame * hop - half
++                for i in max(0, -start)..<min(n, sampleCount - start) {
++                    reconstructed[start + i] += signal[i] * hann[i]
++                }
++            }
++            for i in 0..<sampleCount {
++                reconstructed[i] *= synthesisScale[i]
++                guard reconstructed[i].isFinite else { throw InstrumentalError.modelOutput }
++            }
++            audioOut.append(reconstructed)
++        }
++        return audioOut
++    }
++
++}
+diff --git a/Sources/EeveeSpotify/Karaoke/KaraokeFooterButton.x.swift b/Sources/EeveeSpotify/Karaoke/KaraokeFooterButton.x.swift
+index e00c3b6..6f5c0db 100644
+--- a/Sources/EeveeSpotify/Karaoke/KaraokeFooterButton.x.swift
++++ b/Sources/EeveeSpotify/Karaoke/KaraokeFooterButton.x.swift
+@@ -1,7 +1,10 @@
++import Combine
++import EeveeSpotifyC
+ import Orion
+ import UIKit
+ 
+ struct KaraokeFooterGroup: HookGroup {}
++struct InstrumentalNowPlayingGroup: HookGroup {}
+ 
+ extension Notification.Name {
+     static let eeveeKaraokeLyricsChanged = Notification.Name("EeveeKaraokeLyricsChanged")
+@@ -22,7 +25,7 @@ class KaraokeFooterUnitHook: ClassHook<UIViewController> {
+ enum KaraokeFooterButton {
+     static let meter = PerfMeter("Karaoke][FooterButton")
+ 
+-    private static let button: UIButton = {
++    fileprivate static func capsuleConfiguration() -> UIButton.Configuration {
+         var config: UIButton.Configuration
+         if #available(iOS 26.0, *), KaraokeGlass.isEnabled {
+             config = .glass()
+@@ -30,7 +33,6 @@ enum KaraokeFooterButton {
+             config = .plain()
+             config.background.backgroundColor = UIColor(white: 1, alpha: 0.15)
+         }
+-        config.title = "karaoke_word_synced_button".localized
+         config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer {
+             var attributes = $0
+             attributes.font = .systemFont(ofSize: 13, weight: .semibold)
+@@ -39,15 +41,24 @@ enum KaraokeFooterButton {
+         config.baseForegroundColor = .white
+         config.cornerStyle = .capsule
+         config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14)
++        return config
++    }
++
++    private static let button: UIButton = {
++        var config = capsuleConfiguration()
++        config.title = "karaoke_word_synced_button".localized
+         let button = UIButton(configuration: config)
+         button.overrideUserInterfaceStyle = .dark
++        button.accessibilityLabel = "karaoke_word_synced_button".localized
+         button.addAction(UIAction { _ in KaraokeOverlayPresenter.present() }, for: .primaryActionTriggered)
+         return button
+     }()
+ 
+     private static let observer = NotificationCenter.default.addObserver(
+         forName: .eeveeKaraokeLyricsChanged, object: nil, queue: .main
+-    ) { _ in update() }
++    ) { _ in
++        if let root = button.superview { attach(to: root) }
++    }
+ 
+     private static weak var row: UIStackView?
+ 
+@@ -58,20 +69,111 @@ enum KaraokeFooterButton {
+         }
+         guard let row else { return }
+         let rowFrame = row.convert(row.bounds, to: root)
++        let showLyrics = UserDefaults.lyricsSource.supportsCustomLyricsView &&
++            KaraokeOverlayPresenter.isAvailableForCurrentTrack()
++        button.isHidden = !showLyrics
+         if button.superview !== root { root.addSubview(button) }
+-        else if root.subviews.last !== button { root.bringSubviewToFront(button) }
++
+         let size = button.intrinsicContentSize
+-        let frame = CGRect(x: root.bounds.midX - size.width / 2, y: rowFrame.midY - size.height / 2, width: size.width, height: size.height)
++        let frame = CGRect(x: root.bounds.midX - size.width / 2,
++                           y: rowFrame.midY - size.height / 2,
++                           width: size.width, height: size.height)
+         if button.frame != frame { button.frame = frame }
++        if showLyrics && root.subviews.last !== button { root.bringSubviewToFront(button) }
++    }
++}
++
++class InstrumentalInformationUnitHook: ClassHook<UIViewController> {
++    typealias Group = InstrumentalNowPlayingGroup
++    static let targetName = PlayerInfoDeclutterHook.targetName
++
++    func viewDidLayoutSubviews() {
++        orig.viewDidLayoutSubviews()
++        guard #available(iOS 16.0, *), let root = target.viewIfLoaded else { return }
++        InstrumentalNowPlayingButton.attach(to: root)
++    }
++}
++
++@available(iOS 16.0, *)
++private final class InstrumentalNowPlayingButton {
++    private static var rowKey: UInt8 = 0
++    private let button = UIButton()
++    private let container = UIView()
++
++    static func attach(to root: UIView) {
++        guard let row = root.eeveeFirst(UIStackView.self, where: {
++            $0.axis == .horizontal && addToIndex(in: $0).map { $0 > 0 } == true
++        }), let addToIndex = addToIndex(in: row) else { return }
++        let control: InstrumentalNowPlayingButton
++        if let existing = objc_getAssociatedObject(row, &rowKey) as? InstrumentalNowPlayingButton {
++            control = existing
++        } else {
++            control = InstrumentalNowPlayingButton()
++            objc_setAssociatedObject(row, &rowKey, control, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
++        }
++
++        if !row.arrangedSubviews.contains(where: { $0 === control.container }) {
++            row.insertArrangedSubview(control.container, at: addToIndex)
++        }
++    }
++
++    private static func addToIndex(in row: UIStackView) -> Int? {
++        row.arrangedSubviews.firstIndex { $0.eeveeContainsClass("AddToButton") }
++    }
++
++    private let player = LiveInstrumentalSettings.shared
++    private var changes: AnyCancellable?
++
++    private init() {
++        let side: CGFloat = 44
++        container.translatesAutoresizingMaskIntoConstraints = false
++        button.translatesAutoresizingMaskIntoConstraints = false
++        container.addSubview(button)
++        let minimumHeight = container.heightAnchor.constraint(greaterThanOrEqualToConstant: side)
++        minimumHeight.priority = .defaultHigh
++        NSLayoutConstraint.activate([
++            container.widthAnchor.constraint(equalToConstant: side),
++            minimumHeight,
++            button.heightAnchor.constraint(equalToConstant: side),
++            button.widthAnchor.constraint(equalTo: container.widthAnchor),
++            button.centerXAnchor.constraint(equalTo: container.centerXAnchor),
++            button.centerYAnchor.constraint(equalTo: container.centerYAnchor)
++        ])
++
++        button.overrideUserInterfaceStyle = .dark
++        button.addAction(UIAction { [weak self] _ in
++            guard let self else { return }
++            self.player.setEnabled(!self.player.enabled)
++        }, for: .primaryActionTriggered)
++        changes = player.objectWillChange
++            .receive(on: DispatchQueue.main)
++            .sink { [weak self] _ in self?.update() }
+         update()
+     }
+ 
+-    private static func update() {
+-        button.isHidden = !KaraokeOverlayPresenter.isAvailableForCurrentTrack()
++    private func update() {
++        let enabled = player.enabled
++        var config = KaraokeFooterButton.capsuleConfiguration()
++        config.image = UIImage(systemName: enabled ? "mic.slash.fill" : "mic.slash")
++        config.baseForegroundColor = enabled ? UIColor(red: 0.42, green: 0.93, blue: 0.58, alpha: 1) : .white
++        config.contentInsets = .init(top: 0, leading: 0, bottom: 0, trailing: 0)
++        button.configuration = config
++        button.isSelected = enabled
++        button.isEnabled = player.canToggle
++        button.accessibilityLabel = "instrumental_title".localized
++        button.accessibilityValue = (enabled ? "instrumental_switch_on" : "instrumental_switch_off").localized
+     }
+ }
+ 
+ func activateKaraokeFooterButton() {
++    if #available(iOS 16.0, *), EeveeInstrumentalAvailable() {
++        if NSClassFromString(InstrumentalInformationUnitHook.targetName) != nil {
++            InstrumentalNowPlayingGroup().activate()
++        } else {
++            eeveeLog("[EeveeSpotify][Instrumental] Information unit missing")
++        }
++    }
++
+     guard #available(iOS 15.0, *), UserDefaults.lyricsSource.supportsCustomLyricsView else { return }
+     let start = CFAbsoluteTimeGetCurrent()
+     guard NSClassFromString(KaraokeFooterUnitHook.targetName) != nil else {
+diff --git a/Sources/EeveeSpotify/Karaoke/KaraokePlaybackTracker.swift b/Sources/EeveeSpotify/Karaoke/KaraokePlaybackTracker.swift
+index 5754891..136ef3b 100644
+--- a/Sources/EeveeSpotify/Karaoke/KaraokePlaybackTracker.swift
++++ b/Sources/EeveeSpotify/Karaoke/KaraokePlaybackTracker.swift
+@@ -1,3 +1,4 @@
++import EeveeSpotifyC
+ import Foundation
+ import ObjectiveC.runtime
+ 
+@@ -18,6 +19,7 @@ final class KaraokePlaybackTracker {
+     private var lastPlaybackSpeed: Double = 1.0
+     private var lastIsPlaying: Bool = false
+     private var lastTrackId: String?
++    private var audioTrackURI = ""
+     // Only ever set from the player observer, unlike lastTrackId (which a lyrics fetch also sets).
+     private var observedTrackId: String?
+ 
+@@ -82,19 +84,28 @@ final class KaraokePlaybackTracker {
+             ? String(uriString.dropFirst("spotify:track:".count))
+             : nil
+ 
+-        let positionRaw: Double = (safeValue("position") as? NSNumber)?.doubleValue ?? lastPosition
+-        let playbackSpeed: Double = (safeValue("playbackSpeed") as? NSNumber)?.doubleValue ?? lastPlaybackSpeed
+-        let isPlaying: Bool = (safeValue("isPlaying") as? Bool) ?? lastIsPlaying
++        let reportedPosition = (safeValue("position") as? NSNumber)?.doubleValue
++        let reportedSpeed = (safeValue("playbackSpeed") as? NSNumber)?.doubleValue
++        let reportedPlaying = safeValue("isPlaying") as? Bool
+ 
+         // A state whose item is not a music track (podcast episode, ad, local file)
+         // means the previous track's lyrics no longer apply.
+         let isNonTrackItem = trackId == nil && !uriString.isEmpty
+ 
+         queue.async {
+-            self.lastPosition = positionRaw
+-            self.lastPositionStamp = self.uptimeSec()
+-            self.lastPlaybackSpeed = playbackSpeed
+-            self.lastIsPlaying = isPlaying
++            let now = self.uptimeSec()
++            let estimated = self.lastPosition + (self.lastIsPlaying && self.lastPositionStamp > 0
++                ? (now - self.lastPositionStamp) * self.lastPlaybackSpeed : 0)
++            let trackChanged = !uriString.isEmpty && uriString != self.audioTrackURI
++            let seeked = self.lastPositionStamp > 0 && reportedPosition.map { abs($0 - estimated) > 1.5 } == true
++            if trackChanged || seeked { EeveeInstrumentalReset() }
++            if !uriString.isEmpty { self.audioTrackURI = uriString }
++            if let reportedPlaying = reportedPlaying { EeveeInstrumentalSetPlaying(reportedPlaying) }
++
++            self.lastPosition = reportedPosition ?? self.lastPosition
++            self.lastPositionStamp = now
++            self.lastPlaybackSpeed = reportedSpeed ?? self.lastPlaybackSpeed
++            self.lastIsPlaying = reportedPlaying ?? self.lastIsPlaying
+ 
+             let previousTrackId = self.lastTrackId
+             let previousObservedTrackId = self.observedTrackId
+@@ -138,7 +149,7 @@ final class KaraokePlaybackTracker {
+             let estSeconds = lastIsPlaying
+                 ? lastPosition + elapsed * lastPlaybackSpeed
+                 : lastPosition
+-            return Int(max(0, estSeconds) * 1000)
++            return max(0, Int(max(0, estSeconds) * 1000) - Int(EeveeInstrumentalDelayMs()))
+         }
+     }
+ 
+diff --git a/Sources/EeveeSpotify/Karaoke/LiveInstrumentalSettingsView.swift b/Sources/EeveeSpotify/Karaoke/LiveInstrumentalSettingsView.swift
+new file mode 100644
+index 0000000..7709388
+--- /dev/null
++++ b/Sources/EeveeSpotify/Karaoke/LiveInstrumentalSettingsView.swift
+@@ -0,0 +1,236 @@
++import Combine
++import CoreML
++import EeveeSpotifyC
++import SwiftUI
++import UniformTypeIdentifiers
++
++@available(iOS 16.0, *)
++struct LiveInstrumentalSettingsView: View {
++    @ObservedObject private var player = LiveInstrumentalSettings.shared
++    @State private var choosingModel = false
++
++    var body: some View {
++        List {
++            Section(footer: Text(player.mode.help.localized)) {
++                Picker("instrumental_mode".localized, selection: $player.mode) {
++                    ForEach(InstrumentalMode.supportedCases, id: \.self) { mode in
++                        Text(mode.title.localized).tag(mode)
++                    }
++                }
++                .disabled(player.enabled || player.busy)
++                Toggle("instrumental_title".localized, isOn: Binding(
++                    get: { player.enabled },
++                    set: player.setEnabled
++                ))
++                .disabled(!player.canToggle)
++                TimelineView(.periodic(from: .now, by: 0.5)) { _ in
++                    Text(player.status.localized)
++                        .foregroundColor(.secondary)
++                }
++            }
++            if player.mode != .immediate {
++                Section(footer: Text(player.computeMode.help.localized)) {
++                    Picker("instrumental_compute_mode".localized, selection: $player.computeMode) {
++                        ForEach(InstrumentalComputeMode.allCases, id: \.self) { mode in
++                            Text(mode.title.localized).tag(mode)
++                        }
++                    }
++                    .disabled(player.enabled || player.busy)
++                }
++            }
++            if player.mode != .immediate && !player.hasBundledModel {
++                Button("instrumental_import".localized) { choosingModel = true }
++                    .disabled(player.enabled || player.busy)
++            }
++        }
++        .eeveeSettingsStyle()
++        .fileImporter(isPresented: $choosingModel, allowedContentTypes: [
++            UTType(importedAs: "com.apple.coreml.mlpackage", conformingTo: .package), .package, .folder
++        ]) { result in
++            if case let .success(url) = result { player.importModel(url) }
++        }
++    }
++}
++
++enum InstrumentalMode: String, CaseIterable {
++    case immediate, hq4, melBand
++
++    static var supportedCases: [Self] {
++        if #available(iOS 18.0, *), Bundle.main.url(forResource: "MelBandRoFormer2s", withExtension: "mlmodelc") != nil { return allCases }
++        return [.immediate, .hq4]
++    }
++
++    var modelName: String? {
++        switch self {
++        case .immediate: return nil
++        case .hq4: return "InstHQ4"
++        case .melBand: return "MelBandRoFormer2s"
++        }
++    }
++
++    var missingModelMessage: String {
++        self == .melBand ? "instrumental_melBand_needs_model" : "instrumental_needs_model"
++    }
++
++    var modelErrorMessage: String {
++        self == .melBand ? "instrumental_melBand_model_error" : "instrumental_model_error"
++    }
++
++    var title: String { "instrumental_mode_\(rawValue)" }
++    var help: String {
++        switch self {
++        case .immediate: return "instrumental_immediate_help"
++        case .hq4: return "instrumental_buffer_help"
++        case .melBand: return "instrumental_melBand_help"
++        }
++    }
++}
++
++enum InstrumentalComputeMode: String, CaseIterable {
++    case cpuOnly, gpuPreferred, cpuAndGPU
++
++    var title: String { "instrumental_compute_\(rawValue)" }
++    var help: String { "\(title)_help" }
++}
++
++@available(iOS 16.0, *)
++func restoreLiveInstrumentalAtLaunch() {
++    LiveInstrumentalSettings.shared.restore()
++}
++
++@available(iOS 16.0, *)
++final class LiveInstrumentalSettings: ObservableObject {
++    // Keep the playback effect active when the user closes settings.
++    static let shared = LiveInstrumentalSettings()
++    private let worker = LiveInstrumentalWorker()
++    private let defaults = UserDefaults.standard
++    private static let modeKey = "eevee.liveInstrumental.mode"
++    private static let computeModeKey = "eevee.liveInstrumental.computeMode"
++    private let enabledKey = "eevee.liveInstrumental.enabled"
++    @Published var mode: InstrumentalMode {
++        didSet {
++            message = nil
++            defaults.set(mode.rawValue, forKey: Self.modeKey)
++        }
++    }
++    @Published var computeMode: InstrumentalComputeMode {
++        didSet {
++            message = nil
++            defaults.set(computeMode.rawValue, forKey: Self.computeModeKey)
++        }
++    }
++    @Published private(set) var enabled = false
++    @Published private(set) var busy = false
++    @Published private var message: String?
++
++    private init() {
++        let defaults = UserDefaults.standard
++        let savedMode = InstrumentalMode(rawValue: defaults.string(forKey: Self.modeKey) ?? "")
++        mode = InstrumentalMode.supportedCases.first { $0 == savedMode } ?? .immediate
++        computeMode = defaults.string(forKey: Self.computeModeKey)
++            .flatMap(InstrumentalComputeMode.init(rawValue:)) ?? .cpuAndGPU
++    }
++
++    func restore() {
++        guard defaults.bool(forKey: enabledKey), EeveeInstrumentalAvailable() else { return }
++        setEnabled(true)
++    }
++    var hasBundledModel: Bool { bundledModel != nil }
++
++    private var bundledModel: URL? {
++        guard let name = mode.modelName else { return nil }
++        return Bundle.main.url(forResource: name, withExtension: "mlmodelc")
++    }
++
++    private var storedModel: URL? {
++        guard let name = mode.modelName else { return nil }
++        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
++            .appendingPathComponent("LiveInstrumental", isDirectory: true)
++            .appendingPathComponent("\(name).mlmodelc", isDirectory: true)
++    }
++
++    var modelURL: URL? {
++        if let bundledModel = bundledModel { return bundledModel }
++        guard let storedModel = storedModel, FileManager.default.fileExists(atPath: storedModel.path) else { return nil }
++        return storedModel
++    }
++
++    var canToggle: Bool {
++        !busy && (enabled || mode == .immediate || modelURL != nil)
++    }
++
++    var status: String {
++        if let message = message { return message }
++        if busy { return "instrumental_loading" }
++        if mode != .immediate && modelURL == nil { return mode.missingModelMessage }
++        if !enabled { return "instrumental_off" }
++        switch EeveeInstrumentalStatus() {
++        case 2: return "instrumental_playing"
++        case 3:
++            return computeMode == .gpuPreferred ? "instrumental_compute_gpuPreferred_dry" : "instrumental_dry"
++        case 4: return "instrumental_unsupported_audio"
++        case 5: return "instrumental_immediate_playing"
++        default: return mode == .immediate ? "instrumental_immediate_waiting" : "instrumental_waiting"
++        }
++    }
++
++    func setEnabled(_ enable: Bool) {
++        guard canToggle, enable != enabled else { return }
++        message = nil
++        if !enable {
++            worker.stop()
++            enabled = false
++            defaults.set(false, forKey: enabledKey)
++            return
++        }
++        if mode == .immediate {
++            enabled = EeveeInstrumentalEnableImmediate()
++            defaults.set(enabled, forKey: enabledKey)
++            if !enabled { message = "instrumental_unsupported_audio" }
++            return
++        }
++        guard let modelURL = modelURL else { return }
++        busy = true
++        let selectedMode = mode
++        worker.start(url: modelURL, mode: selectedMode, computeMode: computeMode) { started in
++            DispatchQueue.main.async {
++                self.busy = false
++                self.enabled = started
++                self.defaults.set(started, forKey: self.enabledKey)
++                if !started { self.message = selectedMode.modelErrorMessage }
++            }
++        }
++    }
++
++    func importModel(_ url: URL) {
++        let selectedMode = mode
++        guard let destination = storedModel, url.pathExtension.lowercased() == "mlpackage" else {
++            message = selectedMode.missingModelMessage
++            return
++        }
++        message = nil
++        busy = true
++        DispatchQueue.global(qos: .userInitiated).async {
++            let access = url.startAccessingSecurityScopedResource()
++            defer { if access { url.stopAccessingSecurityScopedResource() } }
++            do {
++                let compiled = try MLModel.compileModel(at: url)
++                let files = FileManager.default
++                defer { try? files.removeItem(at: compiled) }
++                _ = try InstrumentalModel(url: compiled, mode: selectedMode, computeMode: .cpuOnly)
++                try files.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
++                if files.fileExists(atPath: destination.path) {
++                    _ = try files.replaceItemAt(destination, withItemAt: compiled)
++                } else {
++                    try files.moveItem(at: compiled, to: destination)
++                }
++                DispatchQueue.main.async { self.busy = false }
++            } catch {
++                DispatchQueue.main.async {
++                    self.busy = false
++                    self.message = selectedMode.modelErrorMessage
++                }
++            }
++        }
++    }
++}
+diff --git a/Sources/EeveeSpotify/Karaoke/LiveInstrumentalWorker.swift b/Sources/EeveeSpotify/Karaoke/LiveInstrumentalWorker.swift
+new file mode 100644
+index 0000000..5385ff9
+--- /dev/null
++++ b/Sources/EeveeSpotify/Karaoke/LiveInstrumentalWorker.swift
+@@ -0,0 +1,230 @@
++import EeveeSpotifyC
++import Foundation
++import UIKit
++
++@available(iOS 16.0, *)
++final class LiveInstrumentalWorker {
++    private let queue = DispatchQueue(label: "com.eevee.instrumental", qos: .userInitiated)
++    private var timer: DispatchSourceTimer?
++    private var model: InstrumentalModel?
++    private var stream: InstrumentalStreamBuffer?
++    private var generation: UInt32 = 0
++    private let activityLock = NSLock()
++    private var foregroundEpoch: UInt?
++    private var activityEpoch: UInt = 0
++    private var activityObservers: [NSObjectProtocol] = []
++
++    func start(url: URL, mode: InstrumentalMode, computeMode: InstrumentalComputeMode, completion: @escaping (Bool) -> Void) {
++        observeAppActivity()
++        queue.async {
++            do {
++                let model = try InstrumentalModel(url: url, mode: mode, computeMode: computeMode,
++                                                  gpuEpoch: self.currentGPUEpoch())
++                try model.prepareForPlayback(gpuEpoch: self.currentGPUEpoch)
++                self.model = model
++                self.generation = 0
++                let enabled = mode == .melBand ? EeveeInstrumentalEnableMelBand() : EeveeInstrumentalEnable()
++                if !enabled {
++                    self.model = nil
++                    completion(false)
++                    return
++                }
++                let timer = DispatchSource.makeTimerSource(queue: self.queue)
++                timer.schedule(deadline: .now(), repeating: .milliseconds(35), leeway: .milliseconds(5))
++                timer.setEventHandler { [weak self] in
++                    guard let self = self else { return }
++                    autoreleasepool { self.process() }
++                }
++                self.timer = timer
++                timer.resume()
++                completion(true)
++            } catch {
++                self.stopOnQueue()
++                completion(false)
++            }
++        }
++    }
++
++    private func observeAppActivity() {
++        guard activityObservers.isEmpty else { return }
++        let center = NotificationCenter.default
++        activityObservers = [
++            center.addObserver(forName: UIApplication.willResignActiveNotification,
++                               object: nil, queue: .main) { [weak self] _ in
++                self?.setForeground(false)
++            },
++            center.addObserver(forName: UIApplication.didEnterBackgroundNotification,
++                               object: nil, queue: .main) { [weak self] _ in
++                self?.setForeground(false)
++            },
++            center.addObserver(forName: UIApplication.didBecomeActiveNotification,
++                               object: nil, queue: .main) { [weak self] _ in
++                self?.setForeground(true)
++            }
++        ]
++        setForeground(UIApplication.shared.applicationState == .active)
++    }
++
++    deinit {
++        for observer in activityObservers { NotificationCenter.default.removeObserver(observer) }
++    }
++
++    private func setForeground(_ active: Bool) {
++        activityLock.lock()
++        activityEpoch &+= 1
++        foregroundEpoch = active ? activityEpoch : nil
++        activityLock.unlock()
++        EeveeInstrumentalSetAppActive(active)
++    }
++
++    private func currentGPUEpoch() -> UInt? {
++        activityLock.lock()
++        defer { activityLock.unlock() }
++        return foregroundEpoch
++    }
++
++    func stop() {
++        EeveeInstrumentalDisable()
++        queue.async { self.stopOnQueue() }
++    }
++
++    private func stopOnQueue() {
++        timer?.cancel()
++        timer = nil
++        stream = nil
++        model = nil
++    }
++
++    private func process() {
++        let source = EeveeInstrumentalCurrentStream()
++        guard source.generation != 0, let model = model else { return }
++        if source.generation != generation {
++            stream = InstrumentalStreamBuffer(sampleRate: Int(source.sampleRate), window: model.window, hop: model.hop)
++            generation = source.generation
++        }
++        let thermal = ProcessInfo.processInfo.thermalState
++        stream?.process(generation: generation, useModel: thermal != .serious && thermal != .critical) { audio in
++            return try? model.separate(audio, gpuEpoch: self.currentGPUEpoch)
++        }
++    }
++}
++
++@available(iOS 16.0, *)
++private final class InstrumentalStreamBuffer {
++    private let modelWindow: Int
++    private let frameCount: Int
++    private let hop: Int
++    private let toModel: InstrumentalResampler
++    private let fromModel: InstrumentalResampler
++    private var input: [EeveeStereoFrame]
++    private var count = 0
++    private var position: UInt64 = 0
++    private var pending: [EeveeStereoFrame] = []
++    private var output: [EeveeStereoFrame] = []
++    private var written = 0
++
++    init(sampleRate: Int, window: Int, hop: Int) {
++        let modelRate = InstrumentalModel.sampleRate
++        modelWindow = window
++        frameCount = (window * sampleRate + modelRate - 1) / modelRate
++        self.hop = hop * sampleRate / modelRate
++        toModel = InstrumentalResampler(from: sampleRate, to: modelRate)
++        fromModel = InstrumentalResampler(from: modelRate, to: sampleRate)
++        input = Array(repeating: EeveeStereoFrame(left: 0, right: 0), count: frameCount)
++    }
++
++    func process(generation: UInt32, useModel: Bool, separate: ([[Float]]) -> [[Float]]?) {
++        if written < output.count {
++            flush(generation)
++            return
++        }
++
++        let appended = input.withUnsafeMutableBufferPointer { buffer in
++            EeveeInstrumentalRead(generation, buffer.baseAddress! + count, UInt32(frameCount - count))
++        }
++        count += Int(appended)
++        guard count == frameCount else { return }
++
++        let stems: [[Float]]?
++        if useModel {
++            let frames = toModel.convert(input, count: modelWindow)
++            stems = separate([frames.map(\.left), frames.map(\.right)])
++        } else {
++            stems = nil
++        }
++        let overlap = frameCount - hop
++        if let stems {
++            let wet = zip(stems[0], stems[1]).map { EeveeStereoFrame(left: $0.0, right: $0.1) }
++            output = fromModel.convert(wet, count: frameCount)
++            for i in pending.indices {
++                let mix = Float(i + 1) / Float(overlap + 1)
++                output[i].left = pending[i].left * (1 - mix) + output[i].left * mix
++                output[i].right = pending[i].right * (1 - mix) + output[i].right * mix
++            }
++            pending = Array(output[hop...])
++            output.removeLast(overlap)
++        } else {
++            // Crossfades between model windows may only use separated audio.
++            pending.removeAll(keepingCapacity: true)
++            output.removeAll(keepingCapacity: true)
++        }
++        input.replaceSubrange(0..<overlap, with: Array(input[hop...]))
++        count = overlap
++        written = 0
++        if stems != nil { flush(generation) }
++        else { position += UInt64(hop) }
++    }
++
++    private func flush(_ generation: UInt32) {
++        let sent = output.withUnsafeBufferPointer { buffer in
++            EeveeInstrumentalWrite(generation, buffer.baseAddress! + written,
++                                    UInt32(output.count - written), position)
++        }
++        position += UInt64(sent)
++        written += Int(sent)
++    }
++}
++
++// The two supported rates have a repeating rational phase. A windowed sinc
++// filter avoids sending aliased high frequencies to the model at 48 kHz.
++private struct InstrumentalResampler {
++    private let numerator: Int
++    private let denominator: Int
++    private let kernels: [[Float]]
++    private let radius = 16
++
++    init(from: Int, to: Int) {
++        let unit = from == to ? from : 300
++        numerator = from / unit
++        denominator = to / unit
++        let radius = 16
++        let cutoff = min(1, Double(to) / Double(from))
++        kernels = from == to ? [] : (0..<(to / unit)).map { phase in
++            let weights = (-radius + 1...radius).map { tap -> Double in
++                let distance = Double(tap) - Double(phase) / Double(to / unit)
++                let argument = Double.pi * distance * cutoff
++                let sinc = argument == 0 ? 1 : sin(argument) / argument
++                return abs(distance) < Double(radius)
++                    ? sinc * (0.5 + 0.5 * cos(Double.pi * distance / Double(radius))) : 0
++            }
++            let sum = weights.reduce(0, +)
++            return weights.map { Float($0 / sum) }
++        }
++    }
++
++    func convert(_ input: [EeveeStereoFrame], count: Int) -> [EeveeStereoFrame] {
++        guard !kernels.isEmpty else { return input }
++        return (0..<count).map { index in
++            let phase = index * numerator
++            let start = phase / denominator - radius + 1
++            let kernel = kernels[phase % denominator]
++            var frame = EeveeStereoFrame(left: 0, right: 0)
++            for tap in kernel.indices {
++                let sample = input[min(input.count - 1, max(0, start + tap))]
++                frame.left += sample.left * kernel[tap]
++                frame.right += sample.right * kernel[tap]
++            }
++            return frame
++        }
++    }
++}
+diff --git a/Sources/EeveeSpotify/Settings/Views/EeveeSettingsView.swift b/Sources/EeveeSpotify/Settings/Views/EeveeSettingsView.swift
+index 0ce9db5..0538adf 100644
+--- a/Sources/EeveeSpotify/Settings/Views/EeveeSettingsView.swift
++++ b/Sources/EeveeSpotify/Settings/Views/EeveeSettingsView.swift
+@@ -54,12 +54,19 @@ struct EeveeSettingsView: View {
+         return [SettingsEntry(key: pixieDownloadsKey, icon: "arrow.down.circle.fill", color: .green) { AnyView(EmptyView()) }]
+     }
+ 
++    private static var instrumentalEntries: [SettingsEntry] {
++        guard #available(iOS 16.0, *), EeveeInstrumentalAvailable() else { return [] }
++        return [SettingsEntry(key: "instrumental_title", icon: "waveform", color: .purple) {
++            AnyView(LiveInstrumentalSettingsView())
++        }]
++    }
++
+     private static let groups: [SettingsGroup] = [
+         SettingsGroup(key: "settings_group_listening", entries: [
+             SettingsEntry(key: "patching", icon: "hammer.fill", color: .orange) { AnyView(EeveePatchingSettingsView()) },
+             SettingsEntry(key: "lyrics", icon: "quote.bubble.fill", color: .blue) { AnyView(EeveeLyricsSettingsView()) },
+             SettingsEntry(key: "sponsorblock", icon: "forward.end.fill", color: .red) { AnyView(SponsorBlockSettingsView()) },
+-        ] + pixieDownloadsEntries),
++        ] + instrumentalEntries + pixieDownloadsEntries),
+         SettingsGroup(key: "settings_group_looks", entries: [
+             SettingsEntry(key: "appearance", icon: "drop.fill", color: Color(hex: "#30B0C7")) { AnyView(AppearanceSettingsView()) },
+             SettingsEntry(key: "customization", icon: "paintpalette.fill", color: Color(hex: "#64D2FF")) { AnyView(EeveeUISettingsView()) },
+diff --git a/Sources/EeveeSpotify/Tweak.x.swift b/Sources/EeveeSpotify/Tweak.x.swift
+index 89d3557..8235b20 100644
+--- a/Sources/EeveeSpotify/Tweak.x.swift
++++ b/Sources/EeveeSpotify/Tweak.x.swift
+@@ -223,6 +223,10 @@ struct EeveeSpotify: Tweak {
+             return
+         }
+ 
++        if #available(iOS 16.0, *) {
++            DispatchQueue.main.async { restoreLiveInstrumentalAtLaunch() }
++        }
++
+         // Local-only premium force; independent of patching, so premium UI survives everything else being off.
+         activateEeveePremiumForce()
+ 
+diff --git a/Sources/EeveeSpotifyC/LiveInstrumental.m b/Sources/EeveeSpotifyC/LiveInstrumental.m
+new file mode 100644
+index 0000000..037166e
+--- /dev/null
++++ b/Sources/EeveeSpotifyC/LiveInstrumental.m
+@@ -0,0 +1,300 @@
++#include "include/LiveInstrumental.h"
++#include <AudioToolbox/AudioToolbox.h>
++#include <dlfcn.h>
++#include <mach/mach_time.h>
++#include <math.h>
++#include <stdatomic.h>
++#include <stddef.h>
++
++#define RING_SIZE (1u << 19)
++#define RING_MASK (RING_SIZE - 1)
++#define HQ4_DELAY_MS 8000u
++#define MEL_BAND_DELAY_MS 5500u
++#define TRANSITION_MS 20u
++#define RECOVERY_MS 350u
++
++typedef struct {
++    EeveeStereoFrame frame;
++    uint64_t position;
++    uint32_t generation;
++} WetFrame;
++
++typedef void (*PCMCallback)(const void *, const AudioStreamBasicDescription *,
++                            AudioBufferList *, UInt32);
++typedef void (*SetPCMCallback)(PCMCallback);
++
++static EeveeStereoFrame inputRing[RING_SIZE], dryDelay[RING_SIZE];
++static WetFrame outputRing[RING_SIZE];
++static _Atomic uint64_t inputWrite, inputRead, inputStart, outputWrite, outputRead;
++static _Atomic uint32_t request, active, inputReady, rate, status;
++typedef enum { EffectOff, EffectHQ4, EffectImmediate, EffectMelBand } EffectMode;
++static _Atomic EffectMode effectMode;
++static atomic_bool playing = true;
++static atomic_bool appActive = true;
++// Multiple AudioUnits can call concurrently. Only the first supported active
++// source is admitted. Both ring producers and consumers have a single owner.
++static atomic_flag rendering = ATOMIC_FLAG_INIT;
++static const void *source;
++static uint64_t sourceTime, position;
++static _Atomic uint64_t switchAfterTicks;
++static uint32_t wetFade;
++static bool wetPlaying;
++static float centerGain;
++static float centerLow, centerHigh, centerLowAlpha, centerHighAlpha;
++static uint32_t renderGeneration, renderRate;
++
++static uint32_t effectDelayMs(EffectMode mode) {
++    switch (mode) {
++        case EffectHQ4: return HQ4_DELAY_MS;
++        case EffectMelBand: return MEL_BAND_DELAY_MS;
++        default: return 0;
++    }
++}
++
++static SetPCMCallback resolveObserver(void) {
++    return (SetPCMCallback)dlsym(RTLD_DEFAULT, "SpotifyAudioProbeSetInstrumentalObserver");
++}
++
++static EeveeStereoFrame attenuateCenter(EeveeStereoFrame frame) {
++    const float center = 0.5f * (frame.left + frame.right);
++    centerLow += centerLowAlpha * (center - centerLow);
++    centerHigh += centerHighAlpha * (center - centerHigh);
++    centerGain = fminf(1, centerGain + 1.0f / 256);
++    const float reduction = (centerHigh - centerLow) * centerGain;
++    return (EeveeStereoFrame){frame.left - reduction, frame.right - reduction};
++}
++
++// The producer writes positions in increasing order. Matching both endpoints
++// proves this span has no missing or stale frames.
++static bool hasWetSpan(uint64_t read, uint64_t end, const WetFrame *first, uint32_t count) {
++    if (end - read < count) return false;
++    const WetFrame *last = &outputRing[(read + count - 1) & RING_MASK];
++    return last->generation == first->generation && last->position == first->position + count - 1;
++}
++
++static void render(const void *identity, const AudioStreamBasicDescription *format,
++                   AudioBufferList *buffers, UInt32 count) {
++    const EffectMode mode = atomic_load_explicit(&effectMode, memory_order_acquire);
++    const uint32_t delayMs = effectDelayMs(mode);
++    if (mode == EffectOff || !count ||
++        (delayMs != 0 && atomic_load_explicit(&appActive, memory_order_relaxed) &&
++         !atomic_load_explicit(&playing, memory_order_relaxed))) return;
++    if (atomic_flag_test_and_set_explicit(&rendering, memory_order_acquire)) return;
++
++    const uint64_t now = mach_absolute_time();
++    if (source != identity && source && now - sourceTime < atomic_load_explicit(&switchAfterTicks, memory_order_relaxed)) goto done;
++    const uint32_t generation = atomic_load_explicit(&request, memory_order_acquire);
++    const bool planar = (format->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
++    const bool isFloat = (format->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
++    const bool validEncoding = isFloat ? format->mBitsPerChannel == 32 :
++        (format->mBitsPerChannel == 16 && (format->mFormatFlags & kAudioFormatFlagIsSignedInteger));
++    const unsigned width = isFloat ? sizeof(float) : sizeof(int16_t);
++    if (format->mFormatID != kAudioFormatLinearPCM ||
++        (format->mSampleRate != 44100 && format->mSampleRate != 48000) ||
++        format->mChannelsPerFrame != 2 || !validEncoding ||
++        !(format->mFormatFlags & kAudioFormatFlagIsPacked) ||
++        (format->mFormatFlags & kAudioFormatFlagIsBigEndian) ||
++        format->mBytesPerFrame != width * (planar ? 1 : 2) ||
++        count > 8192 || buffers->mNumberBuffers != (planar ? 2u : 1u)) {
++        if (renderGeneration == generation) atomic_fetch_add(&request, 1);
++        atomic_store(&status, 4);
++        goto done;
++    }
++    for (unsigned b = 0; b < buffers->mNumberBuffers; ++b) {
++        if (!buffers->mBuffers[b].mData ||
++            buffers->mBuffers[b].mDataByteSize < count * format->mBytesPerFrame ||
++            buffers->mBuffers[b].mNumberChannels != (planar ? 1u : 2u)) goto done;
++    }
++
++    if (renderGeneration == generation && (source != identity || renderRate != format->mSampleRate)) {
++        // The worker drops the old window when the output route/format changes.
++        atomic_fetch_add(&request, 1);
++        source = NULL;
++        goto done;
++    }
++    uint64_t write = atomic_load_explicit(&inputWrite, memory_order_relaxed);
++    uint64_t read = atomic_load_explicit(&outputRead, memory_order_relaxed);
++    if (renderGeneration != generation) {
++        renderGeneration = generation;
++        renderRate = (uint32_t)format->mSampleRate;
++        position = 0;
++        wetFade = 0;
++        wetPlaying = false;
++        centerGain = 0;
++        centerLow = centerHigh = 0;
++        centerLowAlpha = 1 - expf(-6.2831853f * 160 / renderRate);
++        centerHighAlpha = 1 - expf(-6.2831853f * 7000 / renderRate);
++        read = atomic_load_explicit(&outputWrite, memory_order_acquire);
++        atomic_store_explicit(&outputRead, read, memory_order_release);
++        atomic_store_explicit(&inputStart, write, memory_order_relaxed);
++        atomic_store_explicit(&rate, renderRate, memory_order_relaxed);
++        atomic_store_explicit(&active, generation, memory_order_release);
++    }
++    source = identity;
++    sourceTime = now;
++    const bool immediate = mode == EffectImmediate;
++    if (!immediate && atomic_load_explicit(&inputReady, memory_order_acquire) != generation) goto done;
++
++    const uint64_t consumed = atomic_load_explicit(&inputRead, memory_order_acquire);
++    if (!immediate && write + count - consumed > RING_SIZE) {
++        // The worker fell behind by a full ring. Restart in passthrough on the next callback.
++        atomic_fetch_add(&request, 1);
++        atomic_store(&status, 3);
++        goto done;
++    }
++    const uint64_t outputEnd = atomic_load_explicit(&outputWrite, memory_order_acquire);
++    const uint64_t delay = (uint64_t)renderRate * delayMs / 1000;
++    const uint32_t fadeFrames = renderRate * TRANSITION_MS / 1000;
++    const uint32_t recoveryFrames = renderRate * RECOVERY_MS / 1000;
++    uint32_t result = immediate ? 5 : 1;
++    const unsigned stride = planar ? 1 : 2;
++    void *left = buffers->mBuffers[0].mData;
++    void *right = planar ? buffers->mBuffers[1].mData : left;
++    for (UInt32 i = 0; i < count; ++i, ++position, ++write) {
++        const unsigned l = i * stride, r = l + (planar ? 0 : 1);
++        EeveeStereoFrame frame;
++        if (isFloat) frame = (EeveeStereoFrame){ ((float *)left)[l], ((float *)right)[r] };
++        else frame = (EeveeStereoFrame){ ((int16_t *)left)[l] / 32768.0f, ((int16_t *)right)[r] / 32768.0f };
++        if (!isfinite(frame.left)) frame.left = 0;
++        if (!isfinite(frame.right)) frame.right = 0;
++        EeveeStereoFrame output = {0, 0};
++        if (immediate) {
++            output = attenuateCenter(frame);
++            goto writeOutput;
++        }
++
++        inputRing[write & RING_MASK] = frame;
++        dryDelay[position & RING_MASK] = frame;
++        if (position >= delay) {
++            const uint64_t due = position - delay;
++            output = attenuateCenter(dryDelay[due & RING_MASK]);
++            while (read < outputEnd) {
++                const WetFrame *wet = &outputRing[read & RING_MASK];
++                if (wet->generation != generation || wet->position < due) {
++                    ++read;
++                    continue;
++                }
++                if (wet->position == due) {
++                    if (wetPlaying && !hasWetSpan(read, outputEnd, wet, fadeFrames + 1)) {
++                        wetPlaying = false;
++                    } else if (!wetPlaying && hasWetSpan(read, outputEnd, wet, recoveryFrames)) {
++                        wetPlaying = true;
++                    }
++                    if (wetPlaying && wetFade < fadeFrames) ++wetFade;
++                    else if (!wetPlaying && wetFade > 0) --wetFade;
++                    const float gain = (float)wetFade / fadeFrames;
++                    output.left += (wet->frame.left - output.left) * gain;
++                    output.right += (wet->frame.right - output.right) * gain;
++                    ++read;
++                    result = wetPlaying || wetFade ? 2 : 3;
++                    goto writeOutput;
++                }
++                break;
++            }
++            wetFade = 0;
++            wetPlaying = false;
++            result = 3;
++        }
++writeOutput:
++        if (isFloat) {
++            ((float *)left)[l] = fmaxf(-1, fminf(1, output.left));
++            ((float *)right)[r] = fmaxf(-1, fminf(1, output.right));
++        } else {
++            ((int16_t *)left)[l] = (int16_t)(output.left >= 1 ? 32767 : output.left <= -1 ? -32768 : output.left * 32768);
++            ((int16_t *)right)[r] = (int16_t)(output.right >= 1 ? 32767 : output.right <= -1 ? -32768 : output.right * 32768);
++        }
++    }
++    if (!immediate) {
++        atomic_store_explicit(&inputWrite, write, memory_order_release);
++        atomic_store_explicit(&outputRead, read, memory_order_release);
++    }
++    atomic_store_explicit(&status, result, memory_order_relaxed);
++done:
++    atomic_flag_clear_explicit(&rendering, memory_order_release);
++}
++
++bool EeveeInstrumentalAvailable(void) { return resolveObserver() != NULL; }
++
++static bool enableEffect(EffectMode mode) {
++    SetPCMCallback set = resolveObserver();
++    if (!set) return false;
++    mach_timebase_info_data_t timebase;
++    mach_timebase_info(&timebase);
++    atomic_store(&switchAfterTicks, UINT64_C(350000000) * timebase.denom / timebase.numer);
++    atomic_fetch_add(&request, 1);
++    atomic_store(&status, 1);
++    atomic_store_explicit(&effectMode, mode, memory_order_release);
++    set(render);
++    return true;
++}
++
++bool EeveeInstrumentalEnable(void) { return enableEffect(EffectHQ4); }
++
++bool EeveeInstrumentalEnableMelBand(void) { return enableEffect(EffectMelBand); }
++
++bool EeveeInstrumentalEnableImmediate(void) { return enableEffect(EffectImmediate); }
++
++void EeveeInstrumentalDisable(void) {
++    atomic_store_explicit(&effectMode, EffectOff, memory_order_release);
++    SetPCMCallback set = resolveObserver();
++    if (set) set(NULL);
++}
++
++void EeveeInstrumentalReset(void) {
++    if (atomic_load(&effectMode) == EffectOff) return;
++    atomic_fetch_add(&request, 1);
++    atomic_store(&status, 1);
++}
++
++void EeveeInstrumentalSetPlaying(bool isPlaying) {
++    atomic_store_explicit(&playing, isPlaying, memory_order_relaxed);
++}
++
++void EeveeInstrumentalSetAppActive(bool isActive) {
++    atomic_store_explicit(&appActive, isActive, memory_order_relaxed);
++}
++
++uint32_t EeveeInstrumentalDelayMs(void) {
++    const uint32_t delay = effectDelayMs(atomic_load(&effectMode));
++    if (atomic_load(&request) != atomic_load(&active)) return 0;
++    const uint32_t mode = atomic_load(&status);
++    return mode >= 1 && mode <= 3 ? delay : 0;
++}
++
++EeveeInstrumentalStream EeveeInstrumentalCurrentStream(void) {
++    uint32_t generation = atomic_load_explicit(&active, memory_order_acquire);
++    if (!effectDelayMs(atomic_load(&effectMode)) || generation != atomic_load(&request)) return (EeveeInstrumentalStream){0, 0};
++    return (EeveeInstrumentalStream){generation, atomic_load(&rate)};
++}
++
++uint32_t EeveeInstrumentalRead(uint32_t generation, EeveeStereoFrame *output, uint32_t count) {
++    // The Swift worker is serial. Only it resets the input consumer's cursor.
++    if (EeveeInstrumentalCurrentStream().generation != generation) return 0;
++    if (atomic_load_explicit(&inputReady, memory_order_relaxed) != generation) {
++        atomic_store_explicit(&inputRead, atomic_load(&inputStart), memory_order_relaxed);
++        atomic_store_explicit(&inputReady, generation, memory_order_release);
++    }
++    uint64_t read = atomic_load_explicit(&inputRead, memory_order_relaxed);
++    const uint64_t end = atomic_load_explicit(&inputWrite, memory_order_acquire);
++    if (end - read < count) count = (uint32_t)(end - read);
++    for (uint32_t i = 0; i < count; ++i) output[i] = inputRing[(read + i) & RING_MASK];
++    atomic_store_explicit(&inputRead, read + count, memory_order_release);
++    return count;
++}
++
++uint32_t EeveeInstrumentalWrite(uint32_t generation, const EeveeStereoFrame *input,
++                                uint32_t count, uint64_t firstPosition) {
++    if (EeveeInstrumentalCurrentStream().generation != generation) return 0;
++    uint64_t write = atomic_load_explicit(&outputWrite, memory_order_relaxed);
++    const uint64_t maxWrite = atomic_load_explicit(&outputRead, memory_order_acquire) + RING_SIZE;
++    if (maxWrite - write < count) count = (uint32_t)(maxWrite - write);
++    for (uint32_t i = 0; i < count; ++i) {
++        outputRing[(write + i) & RING_MASK] = (WetFrame){input[i], firstPosition + i, generation};
++    }
++    atomic_store_explicit(&outputWrite, write + count, memory_order_release);
++    return count;
++}
++
++uint32_t EeveeInstrumentalStatus(void) {
++    return atomic_load_explicit(&status, memory_order_relaxed);
++}
+diff --git a/Sources/EeveeSpotifyC/include/LiveInstrumental.h b/Sources/EeveeSpotifyC/include/LiveInstrumental.h
+new file mode 100644
+index 0000000..22123b3
+--- /dev/null
++++ b/Sources/EeveeSpotifyC/include/LiveInstrumental.h
+@@ -0,0 +1,28 @@
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++
++typedef struct {
++    float left;
++    float right;
++} EeveeStereoFrame;
++
++typedef struct {
++    uint32_t generation;
++    uint32_t sampleRate;
++} EeveeInstrumentalStream;
++
++bool EeveeInstrumentalAvailable(void);
++bool EeveeInstrumentalEnable(void);
++bool EeveeInstrumentalEnableMelBand(void);
++bool EeveeInstrumentalEnableImmediate(void);
++void EeveeInstrumentalDisable(void);
++void EeveeInstrumentalReset(void);
++void EeveeInstrumentalSetPlaying(bool playing);
++void EeveeInstrumentalSetAppActive(bool active);
++uint32_t EeveeInstrumentalDelayMs(void);
++EeveeInstrumentalStream EeveeInstrumentalCurrentStream(void);
++uint32_t EeveeInstrumentalRead(uint32_t generation, EeveeStereoFrame *output, uint32_t count);
++uint32_t EeveeInstrumentalWrite(uint32_t generation, const EeveeStereoFrame *input,
++                                 uint32_t count, uint64_t position);
++uint32_t EeveeInstrumentalStatus(void);
+diff --git a/Tests/LiveInstrumentalStream.c b/Tests/LiveInstrumentalStream.c
+new file mode 100644
+index 0000000..1abde39
+--- /dev/null
++++ b/Tests/LiveInstrumentalStream.c
+@@ -0,0 +1,151 @@
++#include <assert.h>
++#include <stdio.h>
++#include "../Sources/EeveeSpotifyC/LiveInstrumental.m"
++
++enum { Frames = 256 };
++static float samples[Frames * 2];
++static EeveeStereoFrame incoming[Frames], instrumental[48000];
++static const int unit;
++static AudioStreamBasicDescription format = {
++    .mSampleRate = 48000, .mFormatID = kAudioFormatLinearPCM,
++    .mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
++    .mBytesPerFrame = 8, .mChannelsPerFrame = 2, .mBitsPerChannel = 32,
++};
++static AudioBufferList buffer = {
++    .mNumberBuffers = 1, .mBuffers = {{ 2, sizeof(samples), samples }},
++};
++
++static void play(float value) {
++    for (unsigned i = 0; i < Frames * 2; ++i) samples[i] = value;
++    render(&unit, &format, &buffer, Frames);
++}
++
++int main(void) {
++    atomic_store(&request, 1);
++    atomic_store(&effectMode, EffectHQ4);
++    for (unsigned i = 0; i < 48000; ++i) instrumental[i] = (EeveeStereoFrame){0.25f, 0.3f};
++
++    play(0.5f);
++    assert(samples[0] == 0.5f);
++    EeveeInstrumentalStream stream = EeveeInstrumentalCurrentStream();
++    assert(stream.generation == 1 && stream.sampleRate == 48000);
++    assert(EeveeInstrumentalRead(1, incoming, Frames) == 0);
++    play(0.5f);
++    assert(samples[0] == 0 && EeveeInstrumentalDelayMs() == 8000);
++    assert(EeveeInstrumentalRead(1, incoming, Frames) == Frames);
++    assert(incoming[0].left == 0.5f && incoming[0].right == 0.5f);
++    const unsigned wetCount = 48 * RECOVERY_MS;
++    const unsigned fadeCount = 48 * TRANSITION_MS;
++    assert(EeveeInstrumentalWrite(1, instrumental, wetCount, 0) == wetCount);
++
++    for (unsigned i = 1; i < 48000 * 8 / Frames; ++i) {
++        play(0.8f);
++        assert(samples[0] == 0);
++        assert(EeveeInstrumentalRead(1, incoming, Frames) == Frames);
++    }
++
++    EeveeInstrumentalSetPlaying(false);
++    play(0.7f);
++    assert(samples[0] == 0.7f);
++    // A stale player-state callback must not bypass the effect while locked
++    // if the audio unit is still rendering.
++    EeveeInstrumentalSetAppActive(false);
++    play(0.9f);
++    assert(EeveeInstrumentalStatus() == 2);
++    for (unsigned i = Frames; i < wetCount - fadeCount; i += Frames) play(0.9f);
++    assert(fabsf(samples[0] - 0.25f) < 0.00001f);
++    assert(fabsf(samples[1] - 0.30f) < 0.00001f);
++
++    float previous = samples[(Frames - 1) * 2];
++    while (position < 48000 * 8 + wetCount + Frames) {
++        play(0.9f);
++        for (unsigned i = 0; i < Frames; ++i) {
++            assert(fabsf(samples[2 * i] - previous) < 0.01f);
++            previous = samples[2 * i];
++        }
++    }
++    assert(EeveeInstrumentalStatus() == 3);
++
++    // A brief island of valid AI audio must not cause another switch.
++    const uint64_t due = position - 48000 * 8;
++    assert(EeveeInstrumentalWrite(1, instrumental, Frames, due) == Frames);
++    play(0.9f);
++    assert(EeveeInstrumentalStatus() == 3 && wetFade == 0);
++    assert(EeveeInstrumentalWrite(1, instrumental, wetCount, due + Frames) == wetCount);
++    play(0.9f);
++    assert(EeveeInstrumentalStatus() == 2 && wetFade == Frames);
++    assert(EeveeInstrumentalDelayMs() == 8000);
++    EeveeInstrumentalSetPlaying(true);
++    EeveeInstrumentalSetAppActive(true);
++
++    EeveeInstrumentalReset();
++    assert(EeveeInstrumentalWrite(1, instrumental, Frames, 0) == 0);
++    play(0.6f);
++    assert(samples[0] == 0.6f && EeveeInstrumentalCurrentStream().generation == 2);
++    assert(EeveeInstrumentalRead(2, incoming, Frames) == 0);
++    play(0.6f);
++    assert(samples[0] == 0);
++    assert(EeveeInstrumentalRead(2, incoming, Frames) == Frames);
++    assert(incoming[0].left == 0.6f);
++
++    atomic_store(&effectMode, EffectMelBand);
++    EeveeInstrumentalReset();
++    play(0.7f);
++    stream = EeveeInstrumentalCurrentStream();
++    assert(stream.generation == 3 && stream.sampleRate == 48000);
++    assert(EeveeInstrumentalRead(stream.generation, incoming, Frames) == 0);
++    for (unsigned i = 0; i < 264000 / Frames; ++i) {
++        play(0.7f);
++        assert(samples[0] == 0);
++        assert(EeveeInstrumentalRead(stream.generation, incoming, Frames) == Frames);
++    }
++    assert(EeveeInstrumentalDelayMs() == 5500);
++    assert(EeveeInstrumentalWrite(stream.generation, instrumental, wetCount, 0) == wetCount);
++    play(0.7f);
++    assert(samples[0] == 0);
++    assert(samples[(Frames - 1) * 2] != 0);
++
++    format.mSampleRate = 32000;
++    play(0.4f);
++    assert(samples[0] == 0.4f && EeveeInstrumentalStatus() == 4);
++    assert(EeveeInstrumentalDelayMs() == 0);
++
++    format.mSampleRate = 48000;
++    atomic_store(&effectMode, EffectImmediate);
++    EeveeInstrumentalReset();
++    EeveeInstrumentalSetPlaying(false);
++    play(0.5f);
++    assert(samples[0] > 0.49f);
++    assert(EeveeInstrumentalStatus() == 5 && EeveeInstrumentalDelayMs() == 0);
++    assert(EeveeInstrumentalCurrentStream().generation == 0);
++
++    EeveeInstrumentalReset();
++    double inputEnergy = 0, outputEnergy = 0;
++    for (unsigned block = 0; block < 32; ++block) {
++        for (unsigned i = 0; i < Frames; ++i) {
++            float sample = 0.5f * sinf(6.2831853f * 1000 * (block * Frames + i) / 48000);
++            samples[2 * i] = samples[2 * i + 1] = sample;
++            if (block > 1) inputEnergy += sample * sample;
++        }
++        render(&unit, &format, &buffer, Frames);
++        if (block > 1) {
++            for (unsigned i = 0; i < Frames; ++i) outputEnergy += samples[2 * i] * samples[2 * i];
++        }
++    }
++    assert(outputEnergy < inputEnergy * 0.15);
++
++    EeveeInstrumentalReset();
++    for (unsigned i = 0; i < Frames; ++i) {
++        samples[2 * i] = 0.5f;
++        samples[2 * i + 1] = -0.5f;
++    }
++    render(&unit, &format, &buffer, Frames);
++    for (unsigned i = 0; i < Frames; ++i) {
++        assert(samples[2 * i] == 0.5f && samples[2 * i + 1] == -0.5f);
++    }
++
++    EeveeInstrumentalDisable();
++    play(0.6f);
++    assert(samples[0] == 0.6f);
++    puts("PASS: buffered playback, smooth fallback and recovery, immediate mode and bypass");
++}
+diff --git a/Tools/LiveInstrumental.md b/Tools/LiveInstrumental.md
+new file mode 100644
+index 0000000..5ee5d73
+--- /dev/null
++++ b/Tools/LiveInstrumental.md
+@@ -0,0 +1,25 @@
++# 播放去人聲
++
++在「正在播放」畫面中，播放控制下方的麥克風圖示也能切換去人聲。這個按鈕與設定頁共用目前的模式和開關狀態。
++
++此功能需要 iOS 16 以上，以及包含新版 Pixie 音訊模組的 EeveeSpotify IPA。相容的 Spotify 建置版本由 Pixie 封裝流程決定，目前為 9.2.0 與 9.2.2。開啟 **EeveeSpotify 設定 → 播放去人聲**，選擇處理模式再打開開關。即時模式無額外緩衝，會抑制置於立體聲中央的人聲與樂器，部分人聲可能保留。AI 模式需要 HQ 4 模型。離開設定頁後，效果持續作用於這支 iPhone 上的播放。App 會記住模式與開關。使用 GitHub Actions 的 **Build IPA (PATCHED)** 時，可勾選 **uvr_hq4** 隨 IPA 內建模型，安裝後可直接開啟。
++
++在已安裝 Xcode 與 Python 3.12 的 Mac 上執行 `bash Tools/prepare-hq4-model.sh /path/to/output`。轉換程式會驗證 HQ 4 權重的 SHA-256、Core ML 輸入輸出格式，以及轉換後的輸出與 ONNX 模型的一致性。可將產生的 `InstHQ4.mlpackage` 傳至 iPhone 後從「檔案」匯入。也可在簽署 IPA 前將 `InstHQ4.mlmodelc` 放在 `Payload/Spotify.app/`，使 app 開啟時自動找到模型。模型轉換沿用 [Music-MelBand-iOS](https://github.com/anton86511/Music-MelBand-iOS/tree/15902924b33122a1f9ba9d3c9f622850666d529e) 的流程。
++
++HQ 4 以約 5.9 秒的視窗推論，播放保留約 8 秒緩衝。切歌或拖動進度會重新緩衝，切換前仍在緩衝區內的尾段會被清掉。關閉去人聲會回到播放器當前進度。推論暫時失敗、錯過播放時限或裝置過熱時，會先對同一位置的緩衝音訊進行中央人聲抑制，直到 AI 伴奏可用。支援此裝置上 44.1 kHz 或 48 kHz 的立體聲 PCM。
++
++選擇 AI 去人聲後，可在「AI 運算模式」選擇以下設定。先關閉去人聲，選好模式後再開啟，App 會記住所選模式。
++
++| 運算模式 | 前景 | 鎖屏或背景 |
++| --- | --- | --- |
++| 僅 CPU | 用 CPU 執行 AI 推論 | 持續用 CPU 執行 AI 推論 |
++| GPU 優先 | 允許 Core ML 使用 GPU，部分運算仍可能由 CPU 執行 | 暫時使用中央人聲抑制 |
++| CPU＋GPU（預設） | 允許 Core ML 使用 CPU 與 GPU，加速推論失敗時以純 CPU 重試 | 用 CPU 繼續 AI 去人聲 |
++
++## Mel-Band RoFormer Core ML（2 秒）
++
++在 iOS 18 以上的「播放去人聲」設定選擇 Mel-Band RoFormer。每次推論使用 2 秒的立體聲音訊，視窗每 1.8 秒向前移動，重疊區交叉淡化。播放緩衝為 5.5 秒，歌詞時間會依實際緩衝偏移。啟用時先預熱模型。推論暫時跟不上時會淡入中央人聲抑制，等累積至少 350 毫秒連續 AI 伴奏後再淡回。需要無額外緩衝時，可選擇原本的即時模式。
++
++使用 Build IPA (PATCHED) 的 Mel-Band RoFormer 選項時，IPA 同時保留 HQ 4 模型。若要手動匯入，選擇 Mel-Band RoFormer 後匯入 MelBandRoFormer2s.mlpackage。Core ML 以 CPU 或 CPU＋GPU 執行。GPU 優先與混合模式會依前景狀態切換，混合模式在背景使用 CPU。
++
++模型權重為 Kimberley Jensen 的 Mel-Band RoFormer Vocal。Core ML 匯出使用 Daisuke Majima 的 BSD-3-Clause 頻譜分離核心。
+diff --git a/Tools/prepare-hq4-model.py b/Tools/prepare-hq4-model.py
+new file mode 100644
+index 0000000..12f6416
+--- /dev/null
++++ b/Tools/prepare-hq4-model.py
+@@ -0,0 +1,74 @@
++"""Convert a UVR MDX-Net ONNX model to the app's Core ML contract."""
++
++import argparse
++import platform
++from pathlib import Path
++
++import coremltools as ct
++import numpy as np
++import onnxruntime as ort
++import torch
++from onnx2torch import convert
++
++FLOAT16 = 65552
++
++
++def verify(output, reference, shape, minimum_snr):
++    if output.shape != shape or not np.isfinite(output).all():
++        raise ValueError("The converted model produced invalid output.")
++    snr = 20 * np.log10(np.linalg.norm(reference) / max(np.linalg.norm(output - reference), 1e-12))
++    if snr < minimum_snr:
++        raise ValueError(f"Conversion fidelity {snr:.1f} dB is below {minimum_snr} dB.")
++    print(f"Verified against ONNX: {snr:.1f} dB SNR", flush=True)
++
++
++def main(source: Path, destination: Path, bins: int):
++    shape = (1, 4, bins, 256)
++    torch.set_num_threads(2)
++    options = ort.SessionOptions()
++    options.intra_op_num_threads = 2
++    session = ort.InferenceSession(str(source), options, providers=["CPUExecutionProvider"])
++    audio_spectrum = np.random.default_rng(20).normal(0, 3, shape).astype(np.float32)
++    reference = session.run(["output"], {"input": audio_spectrum})[0]
++    if reference.shape != shape or not np.isfinite(reference).all():
++        raise ValueError("Unexpected ONNX model output.")
++    example = torch.from_numpy(audio_spectrum)
++    network = convert(str(source)).eval()
++    with torch.inference_mode():
++        verify(network(example).numpy(), reference, shape, 75)
++    with torch.no_grad():
++        traced = torch.jit.trace(network, example)
++    model = ct.convert(
++        traced,
++        inputs=[ct.TensorType(name="input", shape=shape, dtype=np.float16)],
++        outputs=[ct.TensorType(name="output", dtype=np.float16)],
++        convert_to="mlprogram",
++        compute_precision=ct.precision.FLOAT32,
++        compute_units=ct.ComputeUnit.CPU_AND_GPU,
++        minimum_deployment_target=ct.target.iOS16,
++        skip_model_load=True,
++    )
++    model.save(str(destination))
++    spec = ct.models.MLModel(str(destination), skip_model_load=True).get_spec()
++    inputs = spec.description.input
++    outputs = spec.description.output
++    if (spec.WhichOneof("Type") != "mlProgram" or len(inputs) != 1 or len(outputs) != 1
++            or inputs[0].name != "input" or outputs[0].name != "output"
++            or tuple(inputs[0].type.multiArrayType.shape) != shape
++            or tuple(outputs[0].type.multiArrayType.shape) != shape
++            or inputs[0].type.multiArrayType.dataType != FLOAT16
++            or outputs[0].type.multiArrayType.dataType != FLOAT16):
++        raise ValueError("Unexpected Core ML model signature.")
++    if platform.system() == "Darwin":
++        loaded = ct.models.MLModel(str(destination), compute_units=ct.ComputeUnit.CPU_ONLY)
++        verify(loaded.predict({"input": audio_spectrum.astype(np.float16)})["output"].astype(np.float32),
++               reference, shape, 40)
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("source", type=Path)
++    parser.add_argument("destination", type=Path)
++    parser.add_argument("--bins", type=int, required=True)
++    args = parser.parse_args()
++    main(args.source, args.destination, args.bins)
+diff --git a/Tools/prepare-hq4-model.sh b/Tools/prepare-hq4-model.sh
+new file mode 100644
+index 0000000..4ad01e9
+--- /dev/null
++++ b/Tools/prepare-hq4-model.sh
+@@ -0,0 +1,29 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++if [[ $# -ne 1 ]]; then
++  echo "Usage: bash Tools/prepare-hq4-model.sh OUTPUT_DIRECTORY" >&2
++  exit 2
++fi
++
++script_dir="$(cd "$(dirname "$0")" && pwd)"
++mkdir -p "$1"
++output="$(cd "$1" && pwd)"
++if [[ -e "$output/InstHQ4.mlpackage" || -e "$output/InstHQ4.mlmodelc" ]]; then
++  echo "Choose a directory without an existing InstHQ4 model." >&2
++  exit 2
++fi
++
++work="$(mktemp -d)"
++trap 'rm -rf "$work"' EXIT
++url="https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Inst_HQ_4.onnx"
++curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' "$url" --output "$work/InstHQ4.onnx"
++printf '%s  %s\n' 3c4b5b9b05090fdf238f38ba5046813982d50e2a652e9cb3324ea79720c3c9c8 "$work/InstHQ4.onnx" | shasum -a 256 -c
++"${HQ4_PYTHON:-python3.12}" -m venv "$work/venv"
++python="$work/venv/bin/python"
++"$python" -m pip install 'torch==2.9.1' 'torchvision==0.24.1' 'coremltools==9.0' \
++  'onnx2torch==1.5.15' 'onnx==1.23.2' 'onnxruntime==1.24.2' 'numpy<2.3'
++"$python" "$script_dir/prepare-hq4-model.py" "$work/InstHQ4.onnx" "$work/InstHQ4.mlpackage" --bins 2560
++xcrun --sdk iphoneos coremlcompiler compile "$work/InstHQ4.mlpackage" "$work"
++test -d "$work/InstHQ4.mlmodelc"
++mv "$work/InstHQ4.mlpackage" "$work/InstHQ4.mlmodelc" "$output/"
+diff --git a/Tools/prepare-mel-band-roformer.py b/Tools/prepare-mel-band-roformer.py
+new file mode 100644
+index 0000000..939dc7a
+--- /dev/null
++++ b/Tools/prepare-mel-band-roformer.py
+@@ -0,0 +1,150 @@
++"""Export the 2-second Kimberley Jensen vocal separator for Core ML."""
++
++import argparse
++import copy
++from pathlib import Path
++import sys
++import tempfile
++import time
++from urllib.request import urlretrieve
++
++import coremltools as ct
++from huggingface_hub import hf_hub_download
++import numpy as np
++import torch
++from torch import nn
++from torch.nn import functional as F
++
++FFT = 2048
++HOP = 441
++SAMPLES = 88_200
++BINS = FFT // 2 + 1
++FRAMES = SAMPLES // HOP + 1
++SHAPE = (1, 4, BINS, FRAMES)
++KIM_REF = "25f44ffb55ee3c301281bba21b2d6d311cb69ae2"
++ZOO_REF = "e70996c531ad7d58b5cd7218b703d5b369cb34d0"
++
++
++class FixedRotary(nn.Module):
++    def __init__(self, rotary, length):
++        super().__init__()
++        angles = rotary(torch.arange(length)).detach().float()
++        self.register_buffer("cosine", angles.cos(), persistent=False)
++        self.register_buffer("sine", angles.sin(), persistent=False)
++
++    def rotate_queries_or_keys(self, tensor):
++        pairs = tensor.reshape(*tensor.shape[:-1], -1, 2)
++        perpendicular = torch.stack((-pairs[..., 1], pairs[..., 0]), dim=-1)
++        return tensor * self.cosine + perpendicular.reshape_as(tensor) * self.sine
++
++
++class StereoSpectrogram(nn.Module):
++    def __init__(self, separator):
++        super().__init__()
++        self.separator = separator
++
++    def forward(self, spectrum):
++        # Host planes are L.real, L.imag, R.real and R.imag.
++        paired = spectrum.reshape(1, 2, 2, BINS, FRAMES)
++        interleaved = paired.permute(0, 3, 1, 4, 2).reshape(1, 2 * BINS, FRAMES, 2)
++        vocals = self.separator(interleaved)
++        return vocals.reshape(1, BINS, 2, FRAMES, 2).permute(0, 2, 4, 1, 3).reshape(SHAPE)
++
++
++def reference_model(work):
++    package = work / "models" / "mel_band_roformer"
++    package.mkdir(parents=True)
++    (package.parent / "__init__.py").touch()
++    root = f"https://raw.githubusercontent.com/KimberleyJensen/Mel-Band-Roformer-Vocal-Model/{KIM_REF}"
++    for name in ("__init__.py", "attend.py", "mel_band_roformer.py"):
++        urlretrieve(f"{root}/models/mel_band_roformer/{name}", package / name)
++    zoo = f"https://raw.githubusercontent.com/john-rocky/coreai-model-zoo/{ZOO_REF}"
++    urlretrieve(f"{zoo}/conversion/melband_roformer/export_core.py", work / "export_core.py")
++
++    sys.path.insert(0, str(work))
++    from export_core import SepCore
++    from models.mel_band_roformer import attend
++    from models.mel_band_roformer.mel_band_roformer import MelBandRoformer
++
++    attend.Attend.flash_attn = lambda self, query, key, value: F.scaled_dot_product_attention(query, key, value)
++    reference = MelBandRoformer(
++        dim=384, depth=6, stereo=True, num_stems=1, time_transformer_depth=1,
++        freq_transformer_depth=1, num_bands=60, dim_head=64, heads=8, attn_dropout=0,
++        ff_dropout=0, flash_attn=True, dim_freqs_in=BINS, sample_rate=44_100,
++        stft_n_fft=FFT, stft_hop_length=HOP, stft_win_length=FFT,
++        stft_normalized=False, mask_estimator_depth=2,
++    ).eval()
++    checkpoint = hf_hub_download(
++        "KimberleyJSN/melbandroformer", "MelBandRoformer.ckpt",
++        revision="ac9b0614ab3cd7f77219e18ba494dfd93956c348",
++    )
++    reference.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True))
++    return reference, SepCore
++
++
++def to_audio(planes):
++    packed = planes.float().reshape(2, 2, BINS, FRAMES).permute(0, 2, 3, 1).contiguous()
++    return torch.istft(torch.view_as_complex(packed), FFT, HOP, window=torch.hann_window(FFT), length=SAMPLES)
++
++
++def verify(output, expected, minimum, label):
++    if not torch.isfinite(output).all():
++        raise ValueError(f"{label} produced non-finite samples")
++    score = F.cosine_similarity(output.flatten().double(), expected.flatten().double(), dim=0).item()
++    if not np.isfinite(score) or score < minimum:
++        raise ValueError(f"{label} cosine {score:.6f}, expected at least {minimum}")
++    print(f"{label} cosine {score:.6f}", flush=True)
++
++
++def export(destination):
++    with tempfile.TemporaryDirectory() as directory, torch.no_grad():
++        reference, make_core = reference_model(Path(directory))
++        sample = hf_hub_download(
++            "TrevorJS/MelBandRoformer-Vocal-CoreML", "golden_raw.f32",
++            revision="498dbf1b3c800a72be07ab0b15ed37f9d2b2bb05",
++        )
++        audio = torch.from_numpy(np.fromfile(sample, dtype=np.float32).reshape(2, 352_800)[:, :SAMPLES].copy())
++        expected = reference(audio.unsqueeze(0))[0]
++        stft = torch.stft(audio, FFT, HOP, window=torch.hann_window(FFT), return_complex=True)
++        planes = torch.view_as_real(stft).permute(0, 3, 1, 2).reshape(SHAPE).contiguous()
++
++        separator = make_core(copy.deepcopy(reference))
++        for time_transformer, frequency_transformer in separator.layers:
++            for transformer, length in ((time_transformer, FRAMES), (frequency_transformer, 60)):
++                for attention, _ in transformer.layers:
++                    attention.rotary_embed = FixedRotary(attention.rotary_embed, length)
++        wrapped = StereoSpectrogram(separator).eval()
++        verify(to_audio(wrapped(planes)), expected, 0.9999, "Export graph")
++        traced = torch.jit.trace(wrapped, planes, check_trace=False)
++
++        model = ct.convert(
++            traced,
++            inputs=[ct.TensorType(name="input", shape=SHAPE, dtype=np.float16)],
++            outputs=[ct.TensorType(name="output", dtype=np.float16)],
++            minimum_deployment_target=ct.target.iOS18,
++            # Keep attention, normalization and residual paths in float32.
++            # The dense weight matrices still use float16 to limit package size.
++            compute_precision=ct.transform.FP16ComputePrecision(
++                op_selector=lambda op: op.op_type in {"linear", "matmul", "einsum"},
++            ),
++            convert_to="mlprogram",
++            skip_model_load=True,
++        )
++        model.short_description = "Kimberley Jensen Mel-Band RoFormer vocals, 2 s at 44.1 kHz"
++        model.license = "MIT"
++        model.save(str(destination))
++
++        for units in (ct.ComputeUnit.CPU_ONLY, ct.ComputeUnit.CPU_AND_GPU):
++            runtime = ct.models.MLModel(str(destination), compute_units=units)
++            start = time.monotonic()
++            result = runtime.predict({"input": planes.numpy().astype(np.float16)})["output"]
++            elapsed = time.monotonic() - start
++            verify(to_audio(torch.from_numpy(result)), expected, 0.999, units.name)
++            print(f"{units.name} first prediction in {elapsed:.2f} s", flush=True)
++            del runtime
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("output", type=Path)
++    export(parser.parse_args().output)
+diff --git a/layout/Library/Application Support/EeveeSpotify.bundle/en.lproj/Localizable.strings b/layout/Library/Application Support/EeveeSpotify.bundle/en.lproj/Localizable.strings
+index 3a43f92..2668198 100644
+--- a/layout/Library/Application Support/EeveeSpotify.bundle/en.lproj/Localizable.strings	
++++ b/layout/Library/Application Support/EeveeSpotify.bundle/en.lproj/Localizable.strings	
+@@ -1110,3 +1110,34 @@ manage_downloads_subtitle = "Pixie offline downloads";
+ "spotify_did_not_confirm_the_removal" = "Spotify did not confirm the removal";
+ "pixie_could_not_initialize_downloads_supported" = "Pixie could not initialize downloads (%@). Supported Spotify: %@. Detected: %@. Menu and logs remain available.";
+ "spotify_did_not_confirm_removal_of_every" = "Spotify did not confirm removal of every selected track.";
++"instrumental_mode_melBand" = "Mel-Band RoFormer · 2-second window";
++"instrumental_melBand_help" = "Processes playback with a 2-second AI window and a 5.5-second playback buffer. If the AI cannot keep up, the app fades into vocal reduction until sufficient AI audio is ready.";
++"instrumental_melBand_needs_model" = "Import the 2-second MelBandRoFormer2s.mlpackage to use this mode.";
++"instrumental_melBand_model_error" = "Could not load the 2-second Mel-Band RoFormer model.";
++"instrumental_title" = "Live Vocal Reduction";
++"instrumental_mode" = "Mode";
++"instrumental_mode_immediate" = "Immediate vocal reduction";
++"instrumental_mode_hq4" = "AI separation · UVR Inst HQ 4";
++"instrumental_immediate_help" = "Applies as audio plays with no added buffer. Centered instruments may also be reduced, and some vocals may remain.";
++"instrumental_immediate_playing" = "Applying immediate vocal reduction";
++"instrumental_immediate_waiting" = "Waiting for audio…";
++"instrumental_buffer_help" = "Playback on this iPhone uses an 8-second buffer. Turning the effect off returns to Spotify’s current playback position. Center vocal reduction covers gaps in AI output.";
++"instrumental_compute_mode" = "AI compute mode";
++"instrumental_compute_cpuOnly" = "CPU only";
++"instrumental_compute_cpuOnly_help" = "Uses only the CPU for AI inference, including while the screen is locked.";
++"instrumental_compute_gpuPreferred" = "GPU preferred";
++"instrumental_compute_gpuPreferred_help" = "Allows Core ML to use the GPU in the foreground. Some operations may still use the CPU. When GPU-assisted inference is unavailable, center vocal reduction takes over.";
++"instrumental_compute_cpuAndGPU" = "CPU + GPU";
++"instrumental_compute_cpuAndGPU_help" = "Allows Core ML to use the CPU and GPU in the foreground. AI inference switches to CPU-only while locked, in the background, or if GPU-assisted inference fails.";
++"instrumental_compute_gpuPreferred_dry" = "Using center vocal reduction while waiting for GPU-assisted AI output.";
++"instrumental_import" = "Import InstHQ4.mlpackage";
++"instrumental_loading" = "Loading the model…";
++"instrumental_needs_model" = "Import a Core ML InstHQ4.mlpackage to enable live vocal removal.";
++"instrumental_off" = "Original audio";
++"instrumental_playing" = "Playing instrumental";
++"instrumental_dry" = "Using center vocal reduction while AI processing catches up.";
++"instrumental_waiting" = "Waiting for audio or filling the playback buffer…";
++"instrumental_unsupported_audio" = "This audio format cannot be processed. Playing original audio.";
++"instrumental_model_error" = "Could not load the HQ 4 Core ML model.";
++"instrumental_switch_on" = "On";
++"instrumental_switch_off" = "Off";
+diff --git a/layout/Library/Application Support/EeveeSpotify.bundle/zh-TW.lproj/Localizable.strings b/layout/Library/Application Support/EeveeSpotify.bundle/zh-TW.lproj/Localizable.strings
+index 6309ef0..547f14b 100644
+--- a/layout/Library/Application Support/EeveeSpotify.bundle/zh-TW.lproj/Localizable.strings	
++++ b/layout/Library/Application Support/EeveeSpotify.bundle/zh-TW.lproj/Localizable.strings	
+@@ -516,3 +516,35 @@ spicylyrics_api_key_placeholder = "輸入 Spicy 用戶端金鑰";
+ glass_lyrics_view = "自定義歌詞檢視";
+ lyrics_source_restart_popup = "請重新啟動 Spotify，讓新的歌詞來源在所有位置生效。在此之前，已播放過的歌曲會保留舊歌詞。";
+ restart_later = "稍後";
++
++"instrumental_mode_melBand" = "Mel-Band RoFormer・2 秒視窗";
++"instrumental_melBand_help" = "使用 2 秒視窗逐段處理，播放緩衝為 5.5 秒。AI 跟不上時會淡入中央人聲抑制，等伴奏累積足夠後再淡回。";
++"instrumental_melBand_needs_model" = "請匯入 2 秒版 MelBandRoFormer2s.mlpackage。";
++"instrumental_melBand_model_error" = "無法載入 2 秒版 Mel-Band RoFormer 模型。";
++"instrumental_title" = "播放去人聲";
++"instrumental_mode" = "處理模式";
++"instrumental_mode_immediate" = "即時人聲抑制";
++"instrumental_mode_hq4" = "AI 去人聲 · UVR Inst HQ 4";
++"instrumental_immediate_help" = "隨播放處理，無額外緩衝。置中的樂器也可能變小聲，部分人聲可能保留。";
++"instrumental_immediate_playing" = "正在即時抑制人聲";
++"instrumental_immediate_waiting" = "正在等待播放音訊…";
++"instrumental_buffer_help" = "在這支 iPhone 播放時會緩衝約 8 秒。關閉去人聲後，會回到 Spotify 目前的播放位置。AI 伴奏尚未就緒時，會暫時使用中央人聲抑制。";
++"instrumental_compute_mode" = "AI 運算模式";
++"instrumental_compute_cpuOnly" = "僅 CPU";
++"instrumental_compute_cpuOnly_help" = "AI 推論全程使用 CPU，鎖定螢幕時也會繼續運算。";
++"instrumental_compute_gpuPreferred" = "GPU 優先";
++"instrumental_compute_gpuPreferred_help" = "在前景允許 Core ML 使用 GPU，部分運算仍可能由 CPU 執行。無法使用 GPU 加速時，會暫時改用中央人聲抑制。";
++"instrumental_compute_cpuAndGPU" = "CPU＋GPU";
++"instrumental_compute_cpuAndGPU_help" = "在前景允許 Core ML 使用 CPU 與 GPU。鎖屏、切到背景或 GPU 加速推論失敗時，會改用純 CPU 繼續 AI 去人聲。";
++"instrumental_compute_gpuPreferred_dry" = "正在等待 GPU 加速的 AI 伴奏，暫時使用中央人聲抑制。";
++"instrumental_import" = "匯入 InstHQ4.mlpackage";
++"instrumental_loading" = "正在載入模型…";
++"instrumental_needs_model" = "請先匯入 Core ML 格式的 InstHQ4.mlpackage。";
++"instrumental_off" = "原始音訊";
++"instrumental_playing" = "正在播放去人聲伴奏";
++"instrumental_dry" = "AI 正在追上播放進度，暫時使用人聲抑制。";
++"instrumental_waiting" = "正在等待播放音訊或填滿緩衝區…";
++"instrumental_unsupported_audio" = "目前的音訊格式無法處理，正在播放原聲。";
++"instrumental_model_error" = "無法載入 HQ 4 Core ML 模型。";
++"instrumental_switch_on" = "開啟";
++"instrumental_switch_off" = "關閉";
