@@ -20,13 +20,13 @@ This tweak makes Spotify think you have a Premium subscription, granting free li
 
 ## Build an IPA with UVR Inst HQ 4
 
-1. In your fork, open **Actions → Build IPA (PATCHED) → Run workflow**. Leave the source branch set to `Master`.
-2. In `ipa_url`, paste a direct HTTPS download link to your decrypted Spotify IPA. Self-hosted links and Dropbox links with `dl=1` work if the runner can download the file without signing in.
-3. Turn on `uvr_hq4` and run the workflow. It automatically detects the Spotify version, builds the tweak, and includes the Core ML model.
-4. Open the completed run and download **EeveeSpotify-IPA** from **Artifacts**. The archive contains the `-HQ4.ipa`. Selecting **filebin** or **both** also puts a direct IPA link in the run summary.
-5. After signing and installing, open **EeveeSpotify settings → Live Vocal Reduction** and choose **AI separation · UVR Inst HQ 4**.
+1. Open [**Actions → Build IPA (PATCHED)**](https://github.com/anton86511/EeveeSpotifyReincarnated/actions/workflows/buildpatched.yml). If you do not have write access, fork or sync the repository, enable Actions in your fork, and open the workflow there.
+2. Tap **Run workflow** and select a **release_version**. The four Releases choices build from the matching Git tag and include UVR Inst HQ 4 automatically. Leave **Use workflow from** on the default branch.
+3. Paste your own direct HTTPS download link into **ipa_url** and tap **Run workflow**. The Releases choices require a decrypted Spotify 9.2.2 IPA with the matching executable. Dropbox links with `dl=1` work if the runner can download the file without signing in.
+4. Open the completed run and download **EeveeSpotify-IPA** from **Artifacts**. The archive contains the built `.ipa`. Selecting **filebin** or **both** uploads the IPA to Filebin and puts a direct link in the run summary.
+5. After signing and installing, open **EeveeSpotify settings → Live Vocal Reduction** and choose **AI separation · UVR Inst HQ 4**. HQ 4 requires iOS 16 or later.
 
-AI vocal removal requires iOS 16 or later and a Spotify executable matching the 9.2.0 or 9.2.2 audio profile. A different version or build stops with an explanation before the tweak is compiled. HQ 4 uses the existing eight-second playback buffer.
+To build a source branch, choose **custom-branch**, set **branch**, and enable **uvr_hq4** if you want HQ 4. Custom branch AI builds support the matching Spotify 9.2.0 and 9.2.2 executables.
 
 ## How to build an EeveeSpotify IPA using Github actions
 > [!NOTE]
