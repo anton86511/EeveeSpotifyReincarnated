@@ -2,8 +2,19 @@ name: Build IPA (PATCHED)
 on:
   workflow_dispatch:
     inputs:
+      release_version:
+        description: "Choose a Releases version, or choose custom-branch to build from source"
+        default: "custom-branch"
+        required: true
+        type: choice
+        options:
+          - custom-branch
+          - v7.5.0-spotify-9.2.2-hq4-gray-lyrics
+          - v7.5.0-spotify-9.2.2-hq4-cpu-gpu
+          - v7.5.0-spotify-9.2.2-hq4-nowplaying
+          - v7.5.0-spotify-9.2.2-hq4-lockscreen
       branch:
-        description: "Branch to build from"
+        description: "Branch to build from (custom-branch only)"
         default: "Master"
         required: true
         type: string
@@ -13,7 +24,7 @@ on:
         required: false
         type: string
       uvr_hq4:
-        description: "Bundle UVR Inst HQ 4 AI vocal removal (Spotify 9.2.0 / 9.2.2, iOS 16+)"
+        description: "Bundle UVR Inst HQ 4 (automatically enabled for Releases versions)"
         default: false
         type: boolean
       upload_method:
@@ -32,29 +43,46 @@ env:
 
 jobs:
   build:
-    runs-on: ${{ inputs.uvr_hq4 && 'macos-26-intel' || 'macos-latest' }}
+    runs-on: ${{ (inputs.uvr_hq4 || inputs.release_version != 'custom-branch') && 'macos-26-intel' || 'macos-latest' }}
     permissions:
       contents: read
+    env:
+      RELEASE_VERSION: ${{ inputs.release_version }}
+      ENABLE_UVR_HQ4: ${{ inputs.uvr_hq4 || inputs.release_version != 'custom-branch' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.branch }}
+          ref: ${{ inputs.release_version == 'custom-branch' && inputs.branch || github.sha }}
           fetch-depth: 0
           submodules: recursive
           persist-credentials: false
 
       - name: Require a source IPA for AI vocal removal
-        if: ${{ inputs.uvr_hq4 && inputs.ipa_url == '' }}
+        if: ${{ env.ENABLE_UVR_HQ4 == 'true' && inputs.ipa_url == '' }}
         run: |
           echo "::error::Enter your Spotify IPA download URL to build with AI vocal removal."
           exit 1
+
+      - name: Check out the chosen release
+        if: ${{ inputs.release_version != 'custom-branch' }}
+        run: |
+          set -euo pipefail
+          case "$RELEASE_VERSION" in
+            v7.5.0-spotify-9.2.2-hq4-gray-lyrics|v7.5.0-spotify-9.2.2-hq4-cpu-gpu|v7.5.0-spotify-9.2.2-hq4-nowplaying|v7.5.0-spotify-9.2.2-hq4-lockscreen) ;;
+            *)
+              echo "::error::Choose a supported Releases version from the menu."
+              exit 1 ;;
+          esac
+          git fetch --no-tags --depth=1 https://github.com/anton86511/EeveeSpotifyReincarnated.git "refs/tags/$RELEASE_VERSION"
+          git checkout --detach FETCH_HEAD
+          git submodule update --init --recursive
+          printf '### Releases version\n- %s\n- Commit: %s\n' "$RELEASE_VERSION" "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Download and inspect source IPA
         if: ${{ inputs.ipa_url != '' }}
         env:
           WORKFLOW_SHA: ${{ github.workflow_sha }}
-          ENABLE_UVR_HQ4: ${{ inputs.uvr_hq4 }}
         run: |
           set -euo pipefail
           url=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["inputs"]["ipa_url"])' "$GITHUB_EVENT_PATH")
@@ -79,27 +107,35 @@ jobs:
             echo "::error::$version"
             exit 1
           }
+          if [[ "$RELEASE_VERSION" != custom-branch && "$version" != 9.2.2 ]]; then
+            echo "::error::The chosen release requires a compatible Spotify 9.2.2 IPA. The supplied IPA is $version."
+            exit 1
+          fi
           echo "SPOT_VERSION=$version" >> "$GITHUB_ENV"
           echo "Spotify version: $version"
 
       - name: Apply the HQ 4 audio source
-        if: ${{ inputs.uvr_hq4 }}
+        if: ${{ env.ENABLE_UVR_HQ4 == 'true' }}
         env:
           WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
-          git show "$WORKFLOW_SHA:EeveeSpotify-UVR-HQ4.patch" > "$RUNNER_TEMP/eevee-hq4.patch"
-          if ! git apply --check "$RUNNER_TEMP/eevee-hq4.patch"; then
-            echo "::error::This source branch is incompatible with HQ 4. Choose the Master source branch."
+          set -euo pipefail
+          patch_ref="$WORKFLOW_SHA"
+          if [[ "$RELEASE_VERSION" != custom-branch ]]; then
+            patch_ref=HEAD
+          fi
+          git show "$patch_ref:EeveeSpotify-UVR-HQ4.patch" > "$RUNNER_TEMP/eevee-hq4.patch"
+          if ! git apply "$RUNNER_TEMP/eevee-hq4.patch"; then
+            echo "::error::The HQ 4 patch could not be applied to the selected source."
             exit 1
           fi
-          git apply "$RUNNER_TEMP/eevee-hq4.patch"
 
       - uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: '26.1.1'
 
       - name: Test AI audio transitions
-        if: ${{ inputs.uvr_hq4 }}
+        if: ${{ env.ENABLE_UVR_HQ4 == 'true' }}
         run: |
           xcrun --sdk macosx clang -std=c11 -framework AudioToolbox \
             Tests/LiveInstrumentalStream.c -o "$RUNNER_TEMP/live-instrumental-test"
@@ -175,8 +211,6 @@ jobs:
 
       - name: Inject deb + framework into IPA (cyan)
         if: ${{ inputs.ipa_url != '' }}
-        env:
-          ENABLE_UVR_HQ4: ${{ inputs.uvr_hq4 }}
         run: |
           mkdir -p Outputs/IPAS
           DEB_EXTRACT="$RUNNER_TEMP/deb-extract"
@@ -189,7 +223,9 @@ jobs:
 
           EEVEE_VERSION=$(grep -E '^Version:' control | awk '{print $2}')
           OUT="Outputs/IPAS/EeveeSpotify-${EEVEE_VERSION}-${SPOT_VERSION}.ipa"
-          if [[ "$ENABLE_UVR_HQ4" == true ]]; then
+          if [[ "$RELEASE_VERSION" != custom-branch ]]; then
+            OUT="${OUT%.ipa}-${RELEASE_VERSION#v7.5.0-spotify-9.2.2-}.ipa"
+          elif [[ "$ENABLE_UVR_HQ4" == true ]]; then
             OUT="${OUT%.ipa}-HQ4.ipa"
           fi
 
@@ -277,7 +313,7 @@ jobs:
           Tools/alt-icons.sh "$OUT_IPA"
 
       - name: Bundle and verify UVR Inst HQ 4
-        if: ${{ inputs.uvr_hq4 }}
+        if: ${{ env.ENABLE_UVR_HQ4 == 'true' }}
         run: |
           set -euo pipefail
           model_dir=$(mktemp -d)
