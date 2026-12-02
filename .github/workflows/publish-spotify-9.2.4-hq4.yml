@@ -1,0 +1,55 @@
+name: Publish Spotify 9.2.4 with HQ 4
+
+on:
+  push:
+    branches: [codex/publish-spotify-9.2.4-hq4]
+    paths: [.github/workflows/publish-spotify-9.2.4-hq4.yml]
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: anton86511/EeveeSpotifyReincarnated
+      BUILD_RUN: '46789708974'
+      BUILD_SHA: 52f2438b12ed738a0263666c7c1af45271cd930f
+      RELEASE_TAG: v7.5.1-spotify-9.2.4-hq4
+      IPA: dist/EeveeSpotify-7.5.1-9.2.4-HQ4.ipa
+    steps:
+      - name: Verify and download the HQ 4 build
+        run: |
+          set -euo pipefail
+          build=$(gh api "repos/$GH_REPO/actions/runs/$BUILD_RUN")
+          jq -e --arg sha "$BUILD_SHA" '.head_sha == $sha and .head_branch == "Master" and .path == ".github/workflows/buildpatched.yml"' <<< "$build"
+          gh run watch "$BUILD_RUN" --interval 30 --exit-status
+          gh run download "$BUILD_RUN" --name EeveeSpotify-IPA --dir dist
+          unzip -tq "$IPA"
+          python3 - "$IPA" <<'PY'
+          import plistlib
+          import sys
+          from zipfile import ZipFile
+
+          app = "Payload/Spotify.app/"
+          with ZipFile(sys.argv[1]) as ipa:
+              info = plistlib.loads(ipa.read(app + "Info.plist"))
+              if info.get("CFBundleShortVersionString") != "9.2.4":
+                  raise SystemExit("Unexpected Spotify version")
+              for member in ("InstHQ4.mlmodelc/weights/weight.bin", "Frameworks/SpotifyAudioProbe.dylib"):
+                  if ipa.getinfo(app + member).file_size == 0:
+                      raise SystemExit(f"Empty IPA entry: {member}")
+          PY
+      - name: Publish verified IPA to Releases
+        run: |
+          set -euo pipefail
+          digest=$(sha256sum "$IPA" | cut -d ' ' -f 1)
+          {
+            printf '%s\n\n' '內建 UVR Inst HQ 4 去人聲 AI 模型。到 EeveeSpotify 設定 → 播放去人聲，選擇 HQ 4 模式後開啟。'
+            printf '%s\n\n' '已通過音訊切換測試和 IPA 封裝檢查。尚未在 iPhone 實機測試。'
+            printf 'IPA SHA-256 %s\n' "$digest"
+          } > release-notes.md
+          gh release create "$RELEASE_TAG" "$IPA" --target "$BUILD_SHA" --latest --title 'EeveeSpotify 7.5.1 · Spotify 9.2.4 · HQ 4 AI 去人聲' --notes-file release-notes.md
+          gh release view "$RELEASE_TAG" --json url,assets --jq '.url, .assets[].name'
