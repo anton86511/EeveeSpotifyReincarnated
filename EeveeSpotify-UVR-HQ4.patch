@@ -1100,7 +1100,7 @@ diff --git a/Sources/EeveeSpotify/Settings/Views/EeveeSettingsView.swift b/Sourc
 index 0ce9db5..0538adf 100644
 --- a/Sources/EeveeSpotify/Settings/Views/EeveeSettingsView.swift
 +++ b/Sources/EeveeSpotify/Settings/Views/EeveeSettingsView.swift
-@@ -54,12 +54,19 @@ struct EeveeSettingsView: View {
+@@ -54,13 +54,20 @@ struct EeveeSettingsView: View {
          return [SettingsEntry(key: pixieDownloadsKey, icon: "arrow.down.circle.fill", color: .green) { AnyView(EmptyView()) }]
      }
  
@@ -1116,6 +1116,7 @@ index 0ce9db5..0538adf 100644
              SettingsEntry(key: "patching", icon: "hammer.fill", color: .orange) { AnyView(EeveePatchingSettingsView()) },
              SettingsEntry(key: "lyrics", icon: "quote.bubble.fill", color: .blue) { AnyView(EeveeLyricsSettingsView()) },
              SettingsEntry(key: "sponsorblock", icon: "forward.end.fill", color: .red) { AnyView(SponsorBlockSettingsView()) },
+             SettingsEntry(key: "equalizer", icon: "slider.vertical.3", color: Color(hex: "#BF5AF2")) { AnyView(EqualizerSettingsView()) },
 -        ] + pixieDownloadsEntries),
 +        ] + instrumentalEntries + pixieDownloadsEntries),
          SettingsGroup(key: "settings_group_looks", entries: [
