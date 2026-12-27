@@ -158,7 +158,10 @@ jobs:
 
       - name: Install build tools
         run: |
-          brew install make dpkg ldid wget
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          for tool in make dpkg ldid wget; do
+            brew list --versions "$tool" >/dev/null || brew install "$tool"
+          done
           echo "$(brew --prefix make)/libexec/gnubin" >> $GITHUB_PATH
           python3 -m pip install --upgrade --break-system-packages \
               git+https://github.com/asdfzxcvbn/pyzule-rw.git

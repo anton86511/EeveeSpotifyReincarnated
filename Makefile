@@ -20,7 +20,7 @@ EeveeSpotify_FILES += Sources/EeveeSpotifyC/PixieArtistFollow.x
 EeveeSpotify_FILES += Sources/EeveeSpotifyC/SpeedPitch/SpeedPitchClock.x
 EeveeSpotify_SWIFTFLAGS = -ISources/EeveeSpotifyC/include -Osize
 EeveeSpotify_EXTRA_FRAMEWORKS = EeveeSwiftProtobuf
-EeveeSpotify_FRAMEWORKS = AudioToolbox
+EeveeSpotify_FRAMEWORKS = AudioToolbox UniformTypeIdentifiers
 EeveeSpotify_CFLAGS = -fobjc-arc -ISources/EeveeSpotifyC/include -Os
 
 # RootHide's compatibility implementation of libroot resolves jailbreak paths
