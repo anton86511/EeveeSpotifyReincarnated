@@ -37,6 +37,11 @@ on:
           - filebin
           - both
 
+      publish_release:
+        description: "Publish the verified 9.2.10 authorized-downloads + HQ4 IPA as a GitHub prerelease"
+        default: false
+        type: boolean
+
 env:
   THEOS: ${{ github.workspace }}/theos
   SWIFTPROTOBUF_VERSION: "1.29.0"
@@ -351,8 +356,30 @@ jobs:
           grep -Fx "$probe" "$model_dir/ipa-entries.txt"
           { echo "### UVR Inst HQ 4"; echo "- Spotify $SPOT_VERSION"; echo "- $(basename "$OUT_IPA")"; } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Verify authorized downloads and HQ4 in Spotify 9.2.10 IPA
+        if: ${{ inputs.release_version == 'custom-branch' && inputs.branch == 'spotify-9.2.10-authorized-downloads-hq4' && inputs.ipa_url != '' }}
+        run: |
+          set -euo pipefail
+          test "$SPOT_VERSION" = "9.2.10"
+          test "$ENABLE_UVR_HQ4" = "true"
+          test "${USE_PIXIE:-false}" != "true"
+          python3 - "$OUT_IPA" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as ipa:
+              names = ipa.namelist()
+              app = 'Payload/Spotify.app/'
+              dylibs = [n for n in names if n.startswith(app) and n.endswith('/EeveeSpotify.dylib')]
+              assert len(dylibs) == 1, 'Expected one EeveeSpotify.dylib'
+              data = ipa.read(dylibs[0])
+              assert b'PADController' in data and b'PixieAuthorizedAudio' in data, 'Authorized audio manager is missing'
+              assert app + 'InstHQ4.mlmodelc/weights/weight.bin' in names, 'HQ4 model is missing'
+              assert app + 'Frameworks/SpotifyAudioProbe.dylib' in names, 'HQ4 audio bridge is missing'
+          print('Verified download manager and HQ4 files; runtime testing is still required.')
+          PY
+          echo '### Authorized audio manager and HQ4 verified in IPA' >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload IPA artifact
-        if: ${{ inputs.ipa_url != '' && (inputs.upload_method == 'artifacts' || inputs.upload_method == 'both') }}
+        if: ${{ inputs.ipa_url != '' && (inputs.upload_method == 'artifacts' || inputs.upload_method == 'both' || inputs.publish_release == true) }}
         uses: actions/upload-artifact@v4
         with:
           name: EeveeSpotify-IPA
@@ -377,3 +404,31 @@ jobs:
             echo "- **URL:** ${DOWNLOAD_URL}"
             echo "- _Filebin auto-deletes bins after a period of inactivity — download promptly._"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  publish_authorized_downloads:
+    name: Publish verified authorized downloads + HQ4 prerelease
+    needs: build
+    if: ${{ inputs.publish_release == true && github.ref_name == 'spotify-9.2.10-authorized-downloads-hq4' && inputs.release_version == 'custom-branch' && inputs.branch == 'spotify-9.2.10-authorized-downloads-hq4' && inputs.uvr_hq4 == true && inputs.ipa_url != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified IPA
+        uses: actions/download-artifact@v4
+        with:
+          name: EeveeSpotify-IPA
+          path: release-ipa
+      - name: Create unique prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(find release-ipa -type f -name '*.ipa')
+          test "${#files[@]}" -eq 1
+          ipa="${files[0]}"
+          unzip -tq "$ipa"
+          tag="spotify-9.2.10-authorized-downloads-hq4-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" "$ipa" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Spotify 9.2.10 - Authorized Audio Manager + UVR HQ4" --prerelease \
+            --notes "Adds a separate authorized-file manager for user-owned or licensed HTTPS audio and local imports. Spotify cache extraction and protected audio export are not added. HQ4 files and manager are checked at build time; on-device playback and background operation still require testing."
+          echo "Release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"
