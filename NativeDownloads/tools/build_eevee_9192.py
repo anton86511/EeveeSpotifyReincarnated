@@ -82,12 +82,12 @@ def main():
         parser.error("Choose a new output folder; the output IPA already exists")
 
     if args.generic:
-        patched = native
+        patched, audio = patch_audio_imports(native)
         patched, access_default = patch_offline_access_default(patched)
         patched, backup_default = patch_offline_backup_default(patched)
         patched, lyrics_cache = patch_lyrics_offline_cache(patched, spotify_version)
         patched, key = patch_key_mode(patched)
-        patched, dependency = add_companion_dependency(patched)
+        dependency = {"dependency": "audio imports redirected to companion", "added": True}
         # Last of the cave users, so it takes padding nothing else claimed.
         patched, limits = patch_limits(patched)
         # Unknown code shapes are skipped, not fatal. Say so loudly: "::warning::" lines become
@@ -100,7 +100,6 @@ def main():
                 print(f"::warning::{label} not installed on Spotify {spotify_version}: {result.get('reason')}. {effect}.",
                       file=sys.stderr)
         patched, stale_bytes = strip_stale_signature(patched)
-        audio = {}
         native_trace = {}
         export = {}
     else:
@@ -137,7 +136,7 @@ def main():
         binary.chmod(0o755)
         signing_metadata = sign_preserving_entitlements(binary, native, temporary / "Spotify.entitlements.plist")
         run("xcrun", "dyld_info", "-validate_only", binary)
-        if not args.generic:
+        if audio:
             imports = subprocess.check_output(["xcrun", "dyld_info", "-imports", str(binary)], text=True)
             for change in audio["changes"]:
                 matches = [line for line in imports.splitlines() if change["symbol"] in line]

@@ -10,6 +10,10 @@
 typedef void (*SAPPCMObserver)(const AudioStreamBasicDescription *format,
                                AudioBufferList *buffers, UInt32 frames);
 SAP_EXPORT void SpotifyAudioProbeSetObserver(SAPPCMObserver observer);
+// Optional playback effect. The source identity is stable for the active AudioUnit.
+typedef void (*SAPInstrumentalObserver)(const void *source, const AudioStreamBasicDescription *format,
+                                       AudioBufferList *buffers, UInt32 frames);
+SAP_EXPORT void SpotifyAudioProbeSetInstrumentalObserver(SAPInstrumentalObserver observer);
 
 typedef struct {
     bool backendReady;

@@ -387,13 +387,20 @@ struct EeveeSettingsView: View {
         return [SettingsEntry(key: pixieDownloadsKey, icon: "arrow.down.circle.fill", color: .green) { AnyView(EmptyView()) }]
     }
 
+    private static var instrumentalEntries: [SettingsEntry] {
+        guard #available(iOS 16.0, *), EeveeInstrumentalAvailable() else { return [] }
+        return [SettingsEntry(key: "instrumental_title", icon: "waveform", color: .purple) {
+            AnyView(LiveInstrumentalSettingsView())
+        }]
+    }
+
     private static let groups: [SettingsGroup] = [
         SettingsGroup(key: "settings_group_listening", entries: [
             SettingsEntry(key: "patching", icon: "hammer.fill", color: .orange) { AnyView(EeveePatchingSettingsView()) },
             SettingsEntry(key: "lyrics", icon: "quote.bubble.fill", color: .blue) { AnyView(EeveeLyricsSettingsView()) },
             SettingsEntry(key: "sponsorblock", icon: "forward.end.fill", color: .red) { AnyView(SponsorBlockSettingsView()) },
             SettingsEntry(key: "equalizer", icon: "slider.vertical.3", color: Color(hex: "#BF5AF2")) { AnyView(EqualizerSettingsView()) },
-        ] + pixieDownloadsEntries),
+        ] + instrumentalEntries + pixieDownloadsEntries),
         SettingsGroup(key: "settings_group_looks", entries: [
             SettingsEntry(key: "appearance", icon: "drop.fill", color: Color(hex: "#30B0C7")) { AnyView(AppearanceSettingsView()) },
             SettingsEntry(key: "customization", icon: "paintpalette.fill", color: Color(hex: "#64D2FF")) { AnyView(EeveeUISettingsView()) },

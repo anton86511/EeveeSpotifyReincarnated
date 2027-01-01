@@ -223,6 +223,10 @@ struct EeveeSpotify: Tweak {
             return
         }
 
+        if #available(iOS 16.0, *) {
+            DispatchQueue.main.async { restoreLiveInstrumentalAtLaunch() }
+        }
+
         // Local-only premium force; independent of patching, so premium UI survives everything else being off.
         activateEeveePremiumForce()
 

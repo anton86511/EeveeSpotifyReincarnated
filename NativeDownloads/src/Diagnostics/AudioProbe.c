@@ -42,6 +42,7 @@ static atomic_uint setCalls, callbackAttempts, lastScope, lastType, lastElement,
 static atomic_int lastSetStatus;
 static atomic_uint_fast64_t sampleBufferCalls, playerBufferCalls, compressedBuffers, extractionErrors;
 static _Atomic(SAPPCMObserver) observer;
+static _Atomic(SAPInstrumentalObserver) instrumentalObserver;
 static mach_timebase_info_data_t timebase;
 
 static OSStatus describeUnit(AudioUnit unit, AudioComponentDescription *description) {
@@ -196,7 +197,12 @@ static OSStatus render(void *refcon, AudioUnitRenderActionFlags *flags,
         if(SAPDiagnosticsEnabled())atomic_fetch_add_explicit(&context->errors, 1, memory_order_relaxed);
         return status;
     }
-    processPCM(context, atomic_load_explicit(&context->format, memory_order_acquire), data, frames, true);
+    const AudioStreamBasicDescription *format = atomic_load_explicit(&context->format, memory_order_acquire);
+    processPCM(context, format, data, frames, true);
+    SAPInstrumentalObserver effect = atomic_load_explicit(&instrumentalObserver, memory_order_acquire);
+    if (effect && format && data && !atomic_load_explicit(&context->retired, memory_order_relaxed)) {
+        effect(context, format, data, frames);
+    }
     return status;
 }
 
@@ -360,6 +366,10 @@ SAP_EXPORT OSStatus AudioComponentInstanceDispose(AudioComponentInstance unit) {
 
 SAP_EXPORT void SpotifyAudioProbeSetObserver(SAPPCMObserver callback) {
     atomic_store_explicit(&observer, callback, memory_order_release);
+}
+
+SAP_EXPORT void SpotifyAudioProbeSetInstrumentalObserver(SAPInstrumentalObserver callback) {
+    atomic_store_explicit(&instrumentalObserver, callback, memory_order_release);
 }
 
 SAP_EXPORT void SpotifyAudioProbeReadSnapshot(SAPSnapshot *out) {

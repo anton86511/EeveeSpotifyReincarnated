@@ -1,3 +1,4 @@
+import EeveeSpotifyC
 import Foundation
 import ObjectiveC.runtime
 
@@ -18,6 +19,7 @@ final class KaraokePlaybackTracker {
     private var correctionStamp: TimeInterval = 0
     private let correctionDuration: TimeInterval = 0.5
     private var lastTrackId: String?
+    private var audioTrackURI = ""
     // Only ever set from the player observer, unlike lastTrackId (which a lyrics fetch also sets).
     private var observedTrackId: String?
     // The player last reported a podcast, an ad or a local file.
@@ -84,10 +86,12 @@ final class KaraokePlaybackTracker {
             )
         }
 
+        let reportedPosition = (safeValue("position") as? NSNumber)?.doubleValue
+        let reportedPlaying = safeValue("isPlaying") as? Bool
         let snapshot = queue.sync { (lastPosition, lastPlaybackSpeed, lastIsPlaying) }
-        let positionRaw: Double = (safeValue("position") as? NSNumber)?.doubleValue ?? snapshot.0
+        let positionRaw: Double = reportedPosition ?? snapshot.0
         let playbackSpeed: Double = (safeValue("playbackSpeed") as? NSNumber)?.doubleValue ?? snapshot.1
-        let isPlaying: Bool = (safeValue("isPlaying") as? Bool) ?? snapshot.2
+        let isPlaying: Bool = reportedPlaying ?? snapshot.2
 
         // A state whose item is not a music track (podcast episode, ad, local file)
         // means the previous track's lyrics no longer apply.
@@ -95,6 +99,13 @@ final class KaraokePlaybackTracker {
 
         queue.async {
             let nowStamp = self.uptimeSec()
+            let estimated = self.lastPosition + (self.lastIsPlaying && self.lastPositionStamp > 0
+                ? (nowStamp - self.lastPositionStamp) * self.effectiveSpeed() : 0)
+            let trackChanged = !uriString.isEmpty && uriString != self.audioTrackURI
+            let seeked = self.lastPositionStamp > 0 && reportedPosition.map { abs($0 - estimated) > 1.5 } == true
+            if trackChanged || seeked { EeveeInstrumentalReset() }
+            if !uriString.isEmpty { self.audioTrackURI = uriString }
+            if let reportedPlaying { EeveeInstrumentalSetPlaying(reportedPlaying) }
 
             var newCorrection = 0.0
             if self.lastPositionStamp != 0, self.lastIsPlaying, isPlaying,
@@ -167,7 +178,7 @@ final class KaraokePlaybackTracker {
             let estSeconds = lastIsPlaying
                 ? lastPosition + elapsed * effectiveSpeed() + currentCorrection(at: now)
                 : lastPosition
-            return Int(max(0, estSeconds) * 1000)
+            return max(0, Int(max(0, estSeconds) * 1000) - Int(EeveeInstrumentalDelayMs()))
         }
     }
 
