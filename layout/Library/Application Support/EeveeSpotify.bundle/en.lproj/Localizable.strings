@@ -1233,3 +1233,5 @@ kugou_description = "KuGou: Line-synced lyrics with broad coverage of Asian musi
 "instrumental_model_error" = "Could not load the HQ 4 Core ML model.";
 "instrumental_switch_on" = "On";
 "instrumental_switch_off" = "Off";
+
+lyrics_timing_offset_reset = "Reset timing offset";

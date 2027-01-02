@@ -18,9 +18,9 @@ struct KaraokeOptions: Codable, Hashable {
     var blurIntensity: Double = 1.5
     /// Word-synced highlighting inside the line-based view
     var wordSyncHighlight = true
-    var inlineMiniView = true
+    var inlineMiniView = false
 
-    init(textAlignment: KaraokeTextAlignment = .duet, reversedDirection: Bool = false, enabled: Bool = true, blurIntensity: Double = 1.5, wordSyncHighlight: Bool = true, inlineMiniView: Bool = true) {
+    init(textAlignment: KaraokeTextAlignment = .duet, reversedDirection: Bool = false, enabled: Bool = true, blurIntensity: Double = 1.5, wordSyncHighlight: Bool = true, inlineMiniView: Bool = false) {
         self.textAlignment = textAlignment
         self.reversedDirection = reversedDirection
         self.enabled = enabled
@@ -41,6 +41,6 @@ struct KaraokeOptions: Codable, Hashable {
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         blurIntensity = try container.decodeIfPresent(Double.self, forKey: .blurIntensity) ?? 1.5
         wordSyncHighlight = try container.decodeIfPresent(Bool.self, forKey: .wordSyncHighlight) ?? true
-        inlineMiniView = try container.decodeIfPresent(Bool.self, forKey: .inlineMiniView) ?? true
+        inlineMiniView = try container.decodeIfPresent(Bool.self, forKey: .inlineMiniView) ?? false
     }
 }

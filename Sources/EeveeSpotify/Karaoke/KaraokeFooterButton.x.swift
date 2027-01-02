@@ -75,9 +75,8 @@ enum KaraokeFooterButton {
     }
 
     private static func update() {
-        // The inline mini view replaces the button when it can attach.
-        button.isHidden = (KaraokeInlineCard.isEnabled && KaraokeInlineCard.isSupported)
-            || !KaraokeOverlayPresenter.isAvailableForCurrentTrack()
+        // Keep the full-screen lyrics entry reachable even with the inline mini view enabled.
+        button.isHidden = !KaraokeOverlayPresenter.isAvailableForCurrentTrack()
     }
 }
 
@@ -173,7 +172,9 @@ func activateKaraokeFooterButton() {
     }
 
 
-    guard #available(iOS 15.0, *), UserDefaults.customLyricsViewSourceAllowed else { return }
+    // Availability is evaluated for each track; do not skip installing the hook based on
+    // the source selected at startup (users can change it without relaunching).
+    guard #available(iOS 15.0, *) else { return }
     let start = CFAbsoluteTimeGetCurrent()
     guard NSClassFromString(KaraokeFooterUnitHook.targetName) != nil else {
         eeveeLog("[EeveeSpotify][Karaoke] Footer button skipped: footer unit missing")

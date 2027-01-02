@@ -27,12 +27,12 @@ struct EeveeLyricsSettingsView: View {
 
                 hideOnErrorSection()
                 romanizedLyricsSection()
-                lyricsTimingOffsetSection()
+            }
 
-                if viewModel.lyricsSource.supportsCustomLyricsView || viewModel.lyricsCascade.enabled {
-                    karaokeAppearanceSection()
-                    SettingsResetSection(visible: karaokeOptions != KaraokeOptions()) { karaokeOptions = KaraokeOptions() }
-                }
+            lyricsTimingOffsetSection()
+            if viewModel.lyricsSource.supportsCustomLyricsView || viewModel.lyricsCascade.enabled {
+                karaokeAppearanceSection()
+                SettingsResetSection(visible: karaokeOptions != KaraokeOptions()) { karaokeOptions = KaraokeOptions() }
             }
 
             SpacerView()
@@ -131,7 +131,7 @@ struct EeveeLyricsSettingsView: View {
             Toggle("lyrics_timing_offset_enabled".localized, isOn: $timingEnabled)
 
             if timingEnabled {
-                Stepper(value: $globalTimingMs, in: -2_000...2_000, step: 100) {
+                Stepper(value: $globalTimingMs, in: -10_000...10_000, step: 100) {
                     HStack {
                         Text("lyrics_timing_offset_global".localized)
                         Spacer()
@@ -139,6 +139,12 @@ struct EeveeLyricsSettingsView: View {
                             .foregroundColor(.gray)
                     }
                 }
+                Slider(value: Binding(
+                    get: { Double(globalTimingMs) },
+                    set: { globalTimingMs = Int($0.rounded()) }
+                ), in: -10_000...10_000, step: 100)
+                Button("lyrics_timing_offset_reset".localized) { globalTimingMs = 0 }
+                    .disabled(globalTimingMs == 0)
             }
         } header: {
             Text("lyrics_timing_offset_section".localized)
